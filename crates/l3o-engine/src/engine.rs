@@ -83,14 +83,18 @@ impl Engine {
         let buses = preset
             .buses
             .iter()
-            .map(|bus| BusRuntime {
-                bus: bus.clone(),
-                gain: Gain::new(sample_rate, 10.0),
-                // Chain construction allocates; it happens at engine build
-                // time, never on the render path (control ops are alloc-free).
-                chain: Chain::new(&bus.effects).expect("preset validation"),
-                send_monitor: Gain::new(sample_rate, 10.0),
-                send_stream: Gain::new(sample_rate, 10.0),
+            .map(|bus| {
+                let mut chain = Chain::new(&bus.effects).expect("preset validation");
+                chain.set_bypassed(bus.chain_bypassed);
+                BusRuntime {
+                    bus: bus.clone(),
+                    gain: Gain::new(sample_rate, 10.0),
+                    // Chain construction allocates; it happens at engine build
+                    // time, never on the render path (control ops are alloc-free).
+                    chain,
+                    send_monitor: Gain::new(sample_rate, 10.0),
+                    send_stream: Gain::new(sample_rate, 10.0),
+                }
             })
             .collect();
 
@@ -180,6 +184,7 @@ impl Engine {
             Control::SetMaster { master } => self.apply_master(&master),
             Control::SetChainBypass { id, bypassed } => {
                 if let Some(runtime) = self.bus_mut(id) {
+                    runtime.bus.chain_bypassed = bypassed;
                     runtime.chain.set_bypassed(bypassed);
                 } else {
                     self.ignored_controls += 1;
@@ -248,6 +253,7 @@ impl Engine {
                     .send_stream
                     .set_target(bus.sends.stream.linear_gain());
                 runtime.chain = Chain::new(&bus.effects).expect("preset validation");
+                runtime.chain.set_bypassed(bus.chain_bypassed);
                 if max_block_frames > 0 {
                     runtime.chain.prepare(self.sample_rate, max_block_frames);
                 }

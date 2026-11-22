@@ -1,0 +1,23 @@
+[package]
+name = "l3o-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "l3o-gui"
+path = "src/main.rs"
+
+[dependencies]
+egui = "0.31"
+eframe = { version = "0.31", default-features = false, features = [
+  "default_fonts",
+  "glow",
+  "wayland",
+  "x11",
+] }
+l3o-core = { path = "../l3o-core" }
+l3o-daemon = { path = "../l3o-daemon" }
+l3o-io = { path = "../l3o-io" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

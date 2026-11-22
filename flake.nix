@@ -26,6 +26,15 @@
             ] ++ lib.optionals stdenv.hostPlatform.isLinux [
               pipewire
               alsa-lib
+              # egui/eframe native (winit + glow) link-time dependencies
+              xorg.libX11
+              xorg.libXcursor
+              xorg.libXi
+              xorg.libXrandr
+              xorg.libXinerama
+              libxkbcommon
+              wayland
+              libglvnd
             ];
 
             shellHook = ''

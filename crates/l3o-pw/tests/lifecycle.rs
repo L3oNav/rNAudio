@@ -17,7 +17,7 @@ fn creates_all_seven_sinks_and_is_idempotent() {
         eprintln!("SKIP: pipewire binary not available");
         return;
     };
-    let session = PwSession::connect().expect("connect");
+    let session = harness::connect(&_pw);
     let first = session.ensure_sinks(&instance("a")).expect("ensure");
     assert_eq!(first.len(), 7);
     assert!(
@@ -43,7 +43,7 @@ fn cleanup_removes_only_owned_nodes() {
         eprintln!("SKIP: pipewire binary not available");
         return;
     };
-    let session = PwSession::connect().expect("connect");
+    let session = harness::connect(&_pw);
     let inst = instance("b");
     session.ensure_sinks(&inst).expect("ensure");
 
@@ -72,7 +72,7 @@ fn stale_owned_nodes_from_other_instances_are_replaced() {
         eprintln!("SKIP: pipewire binary not available");
         return;
     };
-    let session = PwSession::connect().expect("connect");
+    let session = harness::connect(&_pw);
     let old = instance("old");
     session.ensure_sinks(&old).expect("old ensure");
 

@@ -131,6 +131,10 @@ pub struct Bus {
     /// bus carries the MVP chain. `default` keeps old presets loadable.
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
+    /// Whole-chain bypass; persisted so a loaded preset restores the exact
+    /// rack state the user saved. `default` keeps old presets loadable.
+    #[serde(default)]
+    pub chain_bypassed: bool,
 }
 
 impl Bus {
@@ -142,6 +146,7 @@ impl Bus {
             muted: false,
             sends: Sends::default(),
             effects: Vec::new(),
+            chain_bypassed: false,
         }
     }
 

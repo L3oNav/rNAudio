@@ -1,0 +1,325 @@
+//! The GUI's view model: pure state plus transitions, with no egui and no
+//! sockets, so every behavior here is unit-testable. The eframe layer
+//! renders this state and forwards user intents as IPC requests; daemon
+//! responses and pushes come back as [`Event`]s.
+
+use l3o_core::{Bus, Master};
+use l3o_daemon::config::Config;
+use l3o_daemon::ipc::{EngineState, ErrorReport, PushBody, ResultBody, StatusReport};
+
+/// Which panel the main area shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Mixer,
+    Rack,
+    Presets,
+    Settings,
+}
+
+/// Connection health, rendered as the top-bar indicator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnState {
+    Connecting,
+    Connected,
+    Reconnecting { attempt: u32 },
+    Unavailable,
+}
+
+/// Anything the background threads deliver to the UI thread.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// Initial snapshot right after (re)connect.
+    Connected(StatusReport),
+    /// A control request failed.
+    RequestFailed(ErrorReport),
+    Status(StatusReport),
+    Push(PushBody),
+    PresetNames(Vec<String>),
+    ConfigLoaded(Config),
+    ConnectionLost,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuiModel {
+    pub conn: ConnState,
+    pub status: Option<StatusReport>,
+    pub presets: Vec<String>,
+    pub config: Option<Config>,
+    /// The language the model reports with (from config once loaded).
+    pub lang: String,
+    pub tab: Tab,
+    /// Bus selected in the rack view.
+    pub rack_bus: u32,
+    /// Last error, shown as a banner until dismissed.
+    pub banner: Option<String>,
+    /// Draft text for "save preset as".
+    pub preset_draft: String,
+}
+
+impl Default for GuiModel {
+    fn default() -> Self {
+        Self {
+            conn: ConnState::Connecting,
+            status: None,
+            presets: Vec::new(),
+            config: None,
+            lang: "en".to_string(),
+            tab: Tab::Mixer,
+            rack_bus: 4, // Mic carries the MVP chain by default.
+            banner: None,
+            preset_draft: String::new(),
+        }
+    }
+}
+
+impl GuiModel {
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Connected(status) => {
+                self.conn = ConnState::Connected;
+                self.status = Some(status);
+            }
+            Event::Status(status) => {
+                self.conn = ConnState::Connected;
+                self.status = Some(status);
+            }
+            Event::Push(PushBody::Meters { sources, .. }) => {
+                if let Some(status) = &mut self.status {
+                    status.sources = Some(sources);
+                }
+            }
+            Event::Push(PushBody::Status {
+                engine,
+                panicked,
+                hear_stream,
+            }) => {
+                if let Some(status) = &mut self.status {
+                    status.engine = engine;
+                    status.panicked = panicked;
+                    status.hear_stream = hear_stream;
+                }
+            }
+            Event::PresetNames(names) => {
+                self.presets = names;
+                self.presets.sort();
+            }
+            Event::ConfigLoaded(config) => {
+                self.lang = config.language.clone();
+                self.config = Some(config);
+            }
+            Event::RequestFailed(error) => {
+                self.banner = Some(format!("{} ({:?})", error.message, error.code));
+            }
+            Event::ConnectionLost => {
+                self.conn = match self.conn {
+                    ConnState::Reconnecting { attempt } => ConnState::Reconnecting {
+                        attempt: attempt + 1,
+                    },
+                    _ => ConnState::Reconnecting { attempt: 1 },
+                };
+            }
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.conn == ConnState::Connected
+    }
+
+    pub fn language(&self) -> &str {
+        const SUPPORTED: [&str; 2] = ["en", "es"];
+        if SUPPORTED.contains(&self.lang.as_str()) {
+            &self.lang
+        } else {
+            "en"
+        }
+    }
+
+    /// Buses in display order (stable ids 0..=5 as loaded from the daemon).
+    pub fn buses(&self) -> &[Bus] {
+        self.status
+            .as_ref()
+            .map(|s| s.buses.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn bus(&self, id: u32) -> Option<&Bus> {
+        self.buses().iter().find(|b| b.id.0 == id)
+    }
+
+    pub fn master(&self) -> Option<&Master> {
+        self.status.as_ref().map(|s| &s.master)
+    }
+
+    pub fn engine(&self) -> Option<EngineState> {
+        self.status.as_ref().map(|s| s.engine)
+    }
+
+    pub fn panicked(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.panicked)
+    }
+
+    pub fn hear_stream(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.hear_stream)
+    }
+
+    /// A mutation was rejected: the daemon state is authoritative, so the
+    /// next status refresh reconciles the UI. The banner carries the why.
+    pub fn note_rejection(&mut self, error: ErrorReport) {
+        self.banner = Some(format!("{} ({:?})", error.message, error.code));
+    }
+
+    /// Merge a control response: carries the authoritative status.
+    pub fn note_response(&mut self, status: StatusReport, result: Option<ResultBody>) {
+        self.status = Some(status);
+        if let Some(ResultBody::PresetList { names }) = result {
+            self.presets = names;
+            self.presets.sort();
+        }
+    }
+}
+
+/// Extension kept next to the model so the GUI reads naturally.
+#[cfg(test)]
+mod config_language_codes_tests {
+    #[test]
+    fn language_codes_are_en_and_es() {
+        let codes = crate::i18n::LANGUAGE_CODES;
+        assert_eq!(codes, ["en", "es"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use l3o_core::{BusId, Send, Sends};
+
+    fn status_with_gain(bus: u32, gain_db: f32) -> StatusReport {
+        let mut status = StatusReport::bare(EngineState::Stopped);
+        let mut buses: Vec<Bus> = (0..6).map(|i| Bus::new(i, format!("Bus {i}"))).collect();
+        buses[bus as usize].gain_db = gain_db;
+        status.buses = buses;
+        status
+    }
+
+    #[test]
+    fn connects_and_exposes_buses() {
+        let mut model = GuiModel::default();
+        assert_eq!(model.conn, ConnState::Connecting);
+        model.apply(Event::Connected(status_with_gain(0, -3.0)));
+        assert!(model.connected());
+        assert_eq!(model.buses().len(), 6);
+        assert_eq!(model.bus(0).unwrap().gain_db, -3.0);
+    }
+
+    #[test]
+    fn meter_push_updates_sources_only() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        let snapshot = l3o_io::SourceSnapshot {
+            bus: 0,
+            peak: 0.5,
+            rms: 0.3,
+            underflows: 0,
+            stalled: false,
+            queue_fill: 2,
+            resampler_fill: 0,
+            denoise: "unavailable".into(),
+        };
+        model.apply(Event::Push(PushBody::Meters {
+            sources: vec![snapshot.clone()],
+            stats: Default::default(),
+        }));
+        let status = model.status.clone().unwrap();
+        let sources = status.sources.unwrap();
+        assert_eq!(sources[0].peak, 0.5);
+        // Bus state untouched by meter pushes.
+        assert_eq!(model.buses()[0].gain_db, 0.0);
+    }
+
+    #[test]
+    fn status_push_merges_flags() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        model.apply(Event::Push(PushBody::Status {
+            engine: EngineState::Running,
+            panicked: true,
+            hear_stream: false,
+        }));
+        assert!(model.panicked());
+        assert_eq!(model.engine(), Some(EngineState::Running));
+    }
+
+    #[test]
+    fn connection_loss_escalates_retry_counter() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        model.apply(Event::ConnectionLost);
+        assert_eq!(model.conn, ConnState::Reconnecting { attempt: 1 });
+        model.apply(Event::ConnectionLost);
+        assert_eq!(model.conn, ConnState::Reconnecting { attempt: 2 });
+        // A good status snaps back to connected.
+        model.apply(Event::Status(status_with_gain(0, 0.0)));
+        assert!(model.connected());
+    }
+
+    #[test]
+    fn rejection_sets_banner_and_keeps_state() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(1, -6.0)));
+        model.note_rejection(ErrorReport {
+            code: l3o_daemon::ipc::ErrorCode::Panicked,
+            message: "global panic is active".into(),
+        });
+        assert!(model.banner.is_some());
+        // Prior state is untouched: the daemon remains the source of truth
+        // and the next status refresh reconciles.
+        assert_eq!(model.buses()[1].gain_db, -6.0);
+    }
+
+    #[test]
+    fn response_updates_status_and_preset_list() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        let mut status = status_with_gain(0, -2.0);
+        status.buses[0].sends = Sends {
+            monitor: Send::UNITY,
+            stream: Send::disabled(),
+        };
+        model.note_response(
+            status,
+            Some(ResultBody::PresetList {
+                names: vec!["b".into(), "a".into()],
+            }),
+        );
+        assert_eq!(model.buses()[0].gain_db, -2.0);
+        assert!(!model.buses()[0].sends.stream.enabled);
+        assert_eq!(model.presets, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn config_loaded_drives_language() {
+        let mut model = GuiModel::default();
+        assert_eq!(model.language(), "en");
+        model.apply(Event::ConfigLoaded(Config {
+            language: "es".into(),
+            ..Default::default()
+        }));
+        assert_eq!(model.language(), "es");
+        // Unknown language in config falls back to English.
+        model.apply(Event::ConfigLoaded(Config {
+            language: "fr".into(),
+            ..Default::default()
+        }));
+        assert_eq!(model.language(), "en");
+    }
+
+    #[test]
+    fn bus_lookup_and_rack_selection() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        assert!(model.bus(4).is_some());
+        assert!(model.bus(99).is_none());
+        model.rack_bus = BusId(4).0;
+        assert_eq!(model.bus(model.rack_bus).unwrap().id, BusId(4));
+    }
+}

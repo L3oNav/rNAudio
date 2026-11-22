@@ -201,7 +201,12 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
     let _ = ready.send(Ok(()));
 
     // Bridge std commands into the main loop via a PipeWire channel: the
-    // loop wakes the moment a command arrives.
+    // loop wakes the moment a command arrives. The callback only STAGES the
+    // command and quits the loop; commands are executed below, between
+    // run() cycles. This matters: the handlers run roundtrips, and a
+    // roundtrip nested inside a dispatch callback (iterate() re-entered
+    // from within the loop's own dispatch) receives core `done` events but
+    // never registry `global` events — the client sees an empty graph.
     let (pw_tx, pw_rx) = pw::channel::channel::<Command>();
     std::thread::spawn(move || {
         while let Ok(cmd) = rx.recv() {
@@ -211,29 +216,47 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
         }
     });
 
+    let staged: Rc<RefCell<Vec<Command>>> = Rc::new(RefCell::new(Vec::new()));
     let _attached = pw_rx.attach(mainloop.loop_(), {
+        let staged = staged.clone();
         let mainloop = mainloop.clone();
-        move |cmd| match cmd {
-            Command::Shutdown => mainloop.quit(),
-            Command::EnsureSinks { instance, reply } => {
-                let result = ensure_sinks(&mainloop, &core, &registry, &instance);
-                let _ = reply.send(result);
-            }
-            Command::ListNodes { reply } => {
-                let _ = reply.send(list_nodes(&mainloop, &core, &registry));
-            }
-            Command::Cleanup { instance, reply } => {
-                let _ = reply.send(cleanup(&mainloop, &core, &registry, &instance));
-            }
-            Command::ListPorts { reply } => {
-                let _ = reply.send(list_ports(&mainloop, &core, &registry));
-            }
+        move |cmd| {
+            staged.borrow_mut().push(cmd);
+            mainloop.quit();
         }
     });
 
-    // Runs until Shutdown quits the loop.
-    mainloop.run();
+    // Each run() cycle dispatches whatever the channel delivered, then
+    // returns via quit(); the batch executes at top level, where roundtrip
+    // iterate() calls deliver registry events correctly.
+    loop {
+        mainloop.run();
+        let batch = std::mem::take(&mut *staged.borrow_mut());
+        for cmd in batch {
+            match cmd {
+                Command::Shutdown => return,
+                Command::EnsureSinks { instance, reply } => {
+                    let result = ensure_sinks(&mainloop, &core, &registry, &instance);
+                    let _ = reply.send(result);
+                }
+                Command::ListNodes { reply } => {
+                    let _ = reply.send(list_nodes(&mainloop, &core, &registry));
+                }
+                Command::Cleanup { instance, reply } => {
+                    let _ = reply.send(cleanup(&mainloop, &core, &registry, &instance));
+                }
+                Command::ListPorts { reply } => {
+                    let _ = reply.send(list_ports(&mainloop, &core, &registry));
+                }
+            }
+        }
+    }
 }
+
+/// Roundtrip sequence counter. A unique seq per roundtrip matters: with a
+/// constant seq (e.g. 0) any earlier, still-in-flight `done` satisfies the
+/// wait and the loop returns before the server processed our requests.
+static NEXT_SYNC_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// Runs one roundtrip so pending events (including our own object
 /// creations) are processed by the server. Iterates the underlying loop
@@ -242,8 +265,9 @@ fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> R
     // The done event carries (object-id, seq); the seq only counts when the
     // event is for the core itself. Comparing the wrong field deadlocks every
     // roundtrip (the classic pipewire-rs gotcha).
+    let seq = NEXT_SYNC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x7fff_ffff;
     let pending = core
-        .sync(0)
+        .sync(seq as i32)
         .map_err(|e| PwError::Operation(format!("sync failed: {e}")))?;
     let done = Rc::new(std::cell::Cell::new(false));
     let done_clone = done.clone();

@@ -91,6 +91,10 @@ impl Daemon {
         let mut report = StatusReport::bare(engine);
         report.panicked = self.panicked;
         report.hear_stream = self.hear_stream;
+        // The daemon mirrors every successful mutating request into the
+        // preset, so this is exactly what the engine was told to do.
+        report.buses = self.current_preset.buses.clone();
+        report.master = self.last_master;
         if let Some(run) = &self.run {
             report.stats = Some(run.stats());
             report.sources = Some(run.source_snapshots());
@@ -129,12 +133,17 @@ impl Daemon {
                     return Err(err(ErrorCode::InvalidParameter, "gain out of range"));
                 }
                 self.known_bus(id)?;
-                self.send(Control::SetBusGain {
+                let status = self.send(Control::SetBusGain {
                     id: BusId(id),
                     gain_db,
                     muted,
-                })
-                .map(|s| (s, None))
+                })?;
+                self.mirror(|p| {
+                    let bus = p.bus_mut(BusId(id)).expect("checked above");
+                    bus.gain_db = gain_db;
+                    bus.muted = muted;
+                });
+                Ok((status, None))
             }
             Request::SetBusSend { id, mix, send } => {
                 self.gate_panic()?;
@@ -142,12 +151,18 @@ impl Daemon {
                     return Err(err(ErrorCode::InvalidParameter, "send gain out of range"));
                 }
                 self.known_bus(id)?;
-                self.send(Control::SetBusSend {
+                let status = self.send(Control::SetBusSend {
                     id: BusId(id),
                     mix,
                     send,
-                })
-                .map(|s| (s, None))
+                })?;
+                self.mirror(|p| {
+                    *p.bus_mut(BusId(id))
+                        .expect("checked above")
+                        .sends
+                        .send_mut(mix) = send;
+                });
+                Ok((status, None))
             }
             Request::SetMaster { master } => {
                 self.gate_panic()?;
@@ -162,11 +177,14 @@ impl Daemon {
             Request::SetChainBypass { id, bypassed } => {
                 self.gate_panic()?;
                 self.known_bus(id)?;
-                self.send(Control::SetChainBypass {
+                let status = self.send(Control::SetChainBypass {
                     id: BusId(id),
                     bypassed,
-                })
-                .map(|s| (s, None))
+                })?;
+                self.mirror(|p| {
+                    p.bus_mut(BusId(id)).expect("checked above").chain_bypassed = bypassed;
+                });
+                Ok((status, None))
             }
             Request::SetEffectBypass {
                 id,
@@ -185,11 +203,20 @@ impl Daemon {
             Request::ReorderChain { id, order } => {
                 self.gate_panic()?;
                 self.known_bus(id)?;
-                self.send(Control::ReorderChain {
+                let status = self.send(Control::ReorderChain {
                     id: BusId(id),
-                    order,
-                })
-                .map(|s| (s, None))
+                    order: order.clone(),
+                })?;
+                // `order[i]` is the old slot index now running at position i
+                // (same convention as `l3o_dsp::Chain::reorder`).
+                self.mirror(|p| {
+                    let bus = p.bus_mut(BusId(id)).expect("checked above");
+                    if order.len() == bus.effects.len() {
+                        let old = std::mem::take(&mut bus.effects);
+                        bus.effects = order.iter().map(|&i| old[i as usize].clone()).collect();
+                    }
+                });
+                Ok((status, None))
             }
             Request::ResetChain { id } => {
                 self.gate_panic()?;
@@ -199,6 +226,12 @@ impl Daemon {
             }
             Request::LoadPreset { name } => self.load_preset(&name),
             Request::SavePreset { name, preset } => self.save_preset(&name, &preset),
+            Request::RemovePreset { name } => {
+                self.store
+                    .remove(&name)
+                    .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
+                Ok((self.status(), None))
+            }
             Request::ListPresets => {
                 let names = self
                     .store
@@ -380,6 +413,13 @@ impl Daemon {
             ));
         }
         Ok(())
+    }
+
+    /// Mirrors a successful engine mutation into the preset, keeping
+    /// `StatusReport.buses` exactly descriptive of engine state. Call only
+    /// after the corresponding control handoff succeeded.
+    fn mirror(&mut self, f: impl FnOnce(&mut Preset)) {
+        f(&mut self.current_preset);
     }
 }
 
@@ -671,6 +711,30 @@ mod tests {
         .unwrap();
         let d2 = Daemon::load(None, d2_dirs);
         assert_eq!(d2.block_frames, 256);
+    }
+
+    #[test]
+    fn load_preset_updates_status_buses() {
+        let mut d = daemon();
+        let mut preset = Preset::default();
+        preset.bus_mut(BusId(2)).unwrap().gain_db = -4.0;
+        preset.bus_mut(BusId(2)).unwrap().name = "Music".into();
+        preset.bus_mut(BusId(2)).unwrap().sends.stream.enabled = false;
+        ok_status(d.handle(Request::SavePreset {
+            name: "live".into(),
+            preset: preset.clone(),
+        }));
+        ok_status(d.handle(Request::LoadPreset {
+            name: "live".into(),
+        }));
+
+        let status = d.status();
+        assert_eq!(status.buses.len(), 6);
+        let bus = &status.buses[2];
+        assert_eq!(bus.name, "Music");
+        assert_eq!(bus.gain_db, -4.0);
+        assert!(!bus.sends.stream.enabled);
+        assert_eq!(status.master, preset.master);
     }
 
     // EngineStart on hardware-less CI returns EngineStartFailed and moves the

@@ -76,6 +76,47 @@ impl Drop for HeadlessPipeWire {
     }
 }
 
+/// Serializes tests that redirect the PipeWire runtime dir through the
+/// process environment: env mutation is process-wide, so connects must not
+/// race each other (cargo runs tests on multiple threads).
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Connects a [`l3o_pw::PwSession`] aimed at this harness's daemon.
+///
+/// The harness daemon lives in a private runtime directory, but libpipewire
+/// resolves `pipewire-0` from the process environment — so without this the
+/// client would connect to whatever daemon owns the ambient
+/// `$XDG_RUNTIME_DIR` (on a desktop: the user's session, whose access
+/// policy may hand out no globals at all).
+pub fn connect(pw: &HeadlessPipeWire) -> l3o_pw::PwSession {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var_os("PIPEWIRE_RUNTIME_DIR");
+    // SAFETY: exclusive via ENV_LOCK; all env mutation in these tests goes
+    // through the same lock, and the pw thread reads env only while the
+    // guard is held.
+    unsafe { std::env::set_var("PIPEWIRE_RUNTIME_DIR", &pw.runtime_dir) };
+    let guard = EnvRestore { previous };
+    let result = l3o_pw::PwSession::connect();
+    drop(guard);
+    result.expect("connect to harness daemon")
+}
+
+struct EnvRestore {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        // SAFETY: see `connect`; the ENV_LOCK guard is still held here.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("PIPEWIRE_RUNTIME_DIR", value),
+                None => std::env::remove_var("PIPEWIRE_RUNTIME_DIR"),
+            }
+        }
+    }
+}
+
 /// The nix store ships libpipewire with a compiled-in module dir but SPA
 /// plugins resolve through SPA_PLUGIN_DIR, which a spawned daemon does not
 /// inherit in test environments.

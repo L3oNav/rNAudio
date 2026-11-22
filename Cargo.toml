@@ -9,6 +9,7 @@ members = [
   "crates/l3o-pw",
   "crates/l3o-daemon",
   "crates/l3o-cli",
+  "crates/l3o-gui",
   "xtask",
 ]
 

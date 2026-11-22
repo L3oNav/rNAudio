@@ -1,6 +1,5 @@
 mod harness;
 use harness::HeadlessPipeWire;
-use l3o_pw::PwSession;
 
 #[test]
 fn probe_ports() {
@@ -8,7 +7,7 @@ fn probe_ports() {
         eprintln!("SKIP");
         return;
     };
-    let session = PwSession::connect().expect("connect");
+    let session = harness::connect(&_pw);
     session.ensure_sinks("probe").expect("ensure");
     let ports = session.list_ports().expect("ports");
     eprintln!("=== {} ports ===", ports.len());

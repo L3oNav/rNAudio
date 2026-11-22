@@ -69,6 +69,10 @@ pub enum Request {
         name: String,
         preset: l3o_core::Preset,
     },
+    /// Deletes a stored preset.
+    RemovePreset {
+        name: String,
+    },
     ListPresets,
     GetConfig,
     SetConfig {
@@ -127,6 +131,13 @@ pub struct StatusReport {
     pub protocol_version: u32,
     pub panicked: bool,
     pub hear_stream: bool,
+    /// The mixer's full bus state (names, gains, mutes, sends, chains).
+    /// Present on every status so clients never need a separate fetch.
+    #[serde(default)]
+    pub buses: Vec<l3o_core::Bus>,
+    /// Last master the daemon applied (preset default until changed).
+    #[serde(default)]
+    pub master: l3o_core::Master,
     /// Present while the engine runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<l3o_io::RenderStatsSnapshot>,
@@ -143,6 +154,8 @@ impl StatusReport {
             protocol_version: PROTOCOL_VERSION,
             panicked: false,
             hear_stream: false,
+            buses: Vec::new(),
+            master: l3o_core::Master::default(),
             stats: None,
             sources: None,
             engine_latency_ms: None,
@@ -353,6 +366,9 @@ mod tests {
             Request::SavePreset {
                 name: "Default".into(),
                 preset: l3o_core::Preset::default(),
+            },
+            Request::RemovePreset {
+                name: "Default".into(),
             },
             Request::ListPresets,
             Request::GetConfig,
