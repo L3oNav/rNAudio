@@ -241,16 +241,18 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
 /// creations) are processed by the server. Iterates the underlying loop
 /// directly: `mainloop.run()` may only be entered once per quit cycle.
 fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<(), PwError> {
-    let sync = core
+    // The done event carries (object-id, seq); the seq only counts when the
+    // event is for the core itself. Comparing the wrong field deadlocks every
+    // roundtrip (the classic pipewire-rs gotcha).
+    let pending = core
         .sync(0)
         .map_err(|e| PwError::Operation(format!("sync failed: {e}")))?;
-    let want = sync.seq() as u32;
     let done = Rc::new(std::cell::Cell::new(false));
     let done_clone = done.clone();
     let _listener = core
         .add_listener_local()
-        .done(move |seq, _| {
-            if seq == want {
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == pending {
                 done_clone.set(true);
             }
         })

@@ -127,8 +127,22 @@ fn which_pipewire() -> Option<PathBuf> {
 /// scheduling. SPA config strings do not support comments, so keep this
 /// string comment-free.
 fn headless_config() -> &'static str {
+    // Minimal config, but three things are NOT optional:
+    // - `core.daemon = true` makes the core listen on the socket. Without
+    //   it the daemon runs but never creates pipewire-0, and every test
+    //   silently skips after the socket-wait timeout.
+    // - module-access gives clients registry permissions; without it the
+    //   registry hands out no globals and clients hang.
+    // - module-link-factory lets the tests (and l3o-pw) create links on a
+    //   session-manager-less daemon.
+    // `module-rt` is omitted: headless it blocks ~25 s on a rtkit D-Bus
+    // call before later modules (and the socket) appear, and null sinks
+    // need no realtime scheduling. SPA config strings do not support
+    // comments, so keep this string comment-free.
     r#"
 context.properties = {
+    core.daemon = true
+    core.name = pipewire-0
     default.clock.rate = 48000
     default.clock.quantum = 128
     default.clock.min-quantum = 128
@@ -145,6 +159,8 @@ context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-access }
 ]
 
 context.objects = [

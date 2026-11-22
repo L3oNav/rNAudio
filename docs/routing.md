@@ -1,0 +1,110 @@
+# PipeWire routing policy (Phase 3)
+
+This document is the routing design source referenced by `l3o-pw`. It records
+the decisions required before Phase 3 implementation (plan gate 3): rule
+precedence, clean-shutdown/crash restoration, ownership, and session-manager
+coexistence.
+
+## Topology
+
+`l3od` owns seven PipeWire null sinks: one per bus (`L3O Game`, `L3O Chat`,
+`L3O Media`, `L3O Aux`, `L3O Mic`, `L3O System`) plus the separate
+`L3O Stream` sink that OBS captures. Application playback streams are routed
+**into** the bus sinks; the daemon captures each sink's monitor feed into the
+engine bus of the same id. The engine's master Stream mix is played back into
+the `L3O Stream` sink.
+
+```
+app ─► L3O Game sink ─► monitor ─► engine bus "Game" ─┬─► Monitor ─► headphones
+                                                      └─► Stream  ─► L3O Stream sink ─► OBS
+```
+
+## Ownership and cleanup
+
+- Every sink the daemon creates carries `l3o.instance=<id>` and `l3o.bus=<tag>`.
+- The daemon destroys **only** nodes whose `l3o.instance` equals its own
+  current instance id. Foreign nodes, user routes, and other clients' state
+  are never touched.
+- Sink monitor captures and the Stream playback are client streams owned by
+  the daemon's PipeWire connection: the server removes them automatically when
+  the daemon exits or crashes. They therefore need no stale-state cleanup.
+- Sinks persist after a daemon crash (factory-created objects). The next
+  daemon instance detects owned nodes from a *different* instance id and
+  replaces them (P3.1 behavior).
+
+## Routing precedence
+
+When the daemon decides where an application stream belongs:
+
+1. **Manual move** (`l3o route move`): sticky for the lifetime of that stream
+   node (a stream restart or device renegotiation re-evaluates rules).
+2. **Rules** (persisted, validated data — see `l3o_core::routing`):
+   a process-binary exact match beats an application-name exact match;
+   within the same specificity the earliest rule in the file wins.
+3. **Default**: unknown applications are routed to the `System` bus.
+
+Rules never execute anything and never contain paths or shell fragments; they
+are match data only. A rejected rule never changes active routing.
+
+## Session-manager coexistence
+
+Moving a stream means setting its `target.object` node property (via a
+`SPA_PARAM_Props` param). WirePlumber and other session managers consume that
+property and re-link the stream. On systems **without** a session manager the
+property has no consumer, so after setting it the daemon waits a bounded
+grace period, checks the graph, and creates the links itself with the core
+`link-factory` if (and only if) nobody else did. On session-managed systems
+WirePlumber links within milliseconds and the daemon leaves the graph alone.
+This keeps behavior identical on bare PipeWire (including the headless CI
+daemon) and full desktops, without ever linking a stream twice.
+
+L3O's own streams (bus monitor captures, the `L3O Stream` playback) never
+rely on a session manager: their links are always created explicitly by the
+daemon.
+
+## Restoration on shutdown and failure
+
+- **Clean daemon shutdown**: owned sinks are destroyed; streams that were
+  routed into them revert to the session manager's default routing when the
+  target disappears. No other state is touched.
+- **Engine stop** (daemon keeps running): sinks stay alive and routing
+  persists; capture streams are disconnected and reconnected on the next
+  engine start.
+- **PipeWire restart**: the daemon's supervisor detects the dead connection,
+  marks PipeWire state unavailable (bus sources stall silently), and
+  reconnects with backoff. Reconnection re-ensures the sinks and re-attaches
+  monitors and the Stream playback to the *same* engine queues, so the engine
+  keeps running throughout.
+- **Crash**: no attempt is made to reconstruct arbitrary routing changes made
+  outside L3O after a crash; stale owned sinks are replaced by the next
+  instance.
+
+## Clock and drift
+
+Bus sinks, their monitor captures, and the `L3O Stream` playback live in the
+PipeWire graph clock; the physical Monitor output is rendered on the cpal
+(physical device) clock. These are treated as **independent clocks**: monitor
+feeds pass through the same bounded resampler staging as every other capture
+source, so queue fill stays bounded under drift (covered by the graph drift
+test with a +0.1 % skewed source). Headless measurement of this pipeline is
+recorded in the Phase 3 QA notes; a same-clock ALSA/PipeWire deployment only
+reduces the drift the pipeline already absorbs.
+
+## Latency budget
+
+Contributors to the OBS path: engine block (2.67 ms at 128 frames) +
+PipeWire capture/playback buffers (quantum-sized) + the `L3O Stream` sink
+monitor that OBS taps. Measured end-to-end figures for the headless reference
+pipeline are recorded in the Phase 3 QA checklist; per-hardware numbers go
+into the release matrix.
+
+## Limitations
+
+- Process-tree clients (Chrome, Teams) share one binary name; a binary rule
+  routes the whole tree. Per-PID rules are deliberately not supported (PIDs
+  are recycled); rules match names, not processes.
+- Protected or otherwise special audio stacks that a session manager cannot
+  move are out of scope; they keep whatever routing the session manager
+  gives them.
+- Routing that users change *outside* L3O while the daemon runs is respected
+  until the stream restarts or a rule/manual move re-evaluates it.
