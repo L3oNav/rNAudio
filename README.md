@@ -37,9 +37,20 @@ analysis, and criterion benchmarks. The mic bus ships with the MVP chain
 (gate → EQ → compressor → de-esser → limiter); denoise reports a controlled
 "unavailable" fallback until a realtime denoiser lands. See `docs/dsp.md`.
 
-Not implemented yet: virtual sinks and per-app routing, GUI, packaging,
-macOS/Windows backends. Real-hardware smoke and soak runs are tracked in
-`docs/phase1-qa.md`. See [Roadmap](#roadmap).
+Daemon control and GUI (Phase 4, in progress): IPC v2 adds persistent
+connections with meter/status push subscriptions, effect-chain controls,
+preset load/save/list/remove, validated atomic configuration (symlink-safe,
+last-known-good), global panic (sticky, rejects mutating requests until
+cleared), and "hear the stream" engine tap. `l3o-gui` (egui) is a thin client
+over that socket: mixer strips with meters, master sections, effect rack,
+presets, and settings (language EN/ES, theme, block size, devices, hotkey
+bindings). Tray integration, global hotkey registration, and the E2E matrix
+are still pending.
+
+Not implemented yet: virtual sinks and per-app routing (PipeWire crate is
+present but its lifecycle tests are red — see the Phase 3 notes in
+`docs/routing.md`), packaging, macOS/Windows backends. Real-hardware smoke
+and soak runs are tracked in `docs/phase1-qa.md`. See [Roadmap](#roadmap).
 
 ---
 
@@ -62,11 +73,11 @@ Mic  ─► Bus Mic   ─► [effects] ─► ┘
 
 Routing sources by platform (target design):
 
-| Platform | Bus source | No duplicate audio | Stream delivery |
-|---|---|---|---|
-| Linux | PipeWire null sink per bus | App streams moved into the null sink | Monitor of the `L3O Stream` sink |
-| macOS | Core Audio process taps | `CATapMuteBehavior::mutedWhenTapped` | Process capture / HAL plug-in |
-| Windows | WASAPI process loopback | Session mute or per-app endpoint | OBS app capture / virtual cable |
+| Platform | Bus source                 | No duplicate audio                   | Stream delivery                  |
+| -------- | -------------------------- | ------------------------------------ | -------------------------------- |
+| Linux    | PipeWire null sink per bus | App streams moved into the null sink | Monitor of the `L3O Stream` sink |
+| macOS    | Core Audio process taps    | `CATapMuteBehavior::mutedWhenTapped` | Process capture / HAL plug-in    |
+| Windows  | WASAPI process loopback    | Session mute or per-app endpoint     | OBS app capture / virtual cable  |
 
 ---
 
@@ -130,14 +141,14 @@ The CLI binary is `l3o`:
 cargo run -p l3o-cli -- <command>
 ```
 
-| Command | Purpose |
-|---|---|
-| `status` | Show version, detected platform backend and library versions |
-| `devices` | List output (cpal) and capture/monitor devices (flexaudio) |
-| `processes` | List processes that currently own an audio session |
-| `caps` | Print flexaudio's capability snapshot (does not open streams) |
-| `latency [--device NAME]` | Show format, buffer range and theoretical minimum latency |
-| `tone [--hz F] [--secs S] [--device NAME]` | Play a faded sine tone to verify output |
+| Command                                    | Purpose                                                       |
+| ------------------------------------------ | ------------------------------------------------------------- |
+| `status`                                   | Show version, detected platform backend and library versions  |
+| `devices`                                  | List output (cpal) and capture/monitor devices (flexaudio)    |
+| `processes`                                | List processes that currently own an audio session            |
+| `caps`                                     | Print flexaudio's capability snapshot (does not open streams) |
+| `latency [--device NAME]`                  | Show format, buffer range and theoretical minimum latency     |
+| `tone [--hz F] [--secs S] [--device NAME]` | Play a faded sine tone to verify output                       |
 
 Examples:
 
@@ -229,12 +240,14 @@ flake.nix                  # dev shell and, later, packages/modules
 master.md                  # product and engineering plan
 crates/
   l3o-core/                # domain model: Bus, Send, MixId, Preset, dB helpers
-  l3o-dsp/                 # Processor trait, Gain, future effects
-  l3o-io/                  # cpal playback, flexaudio capture discovery
-  l3o-engine/              # buses -> Monitor/Stream mix routing
-  l3o-platform/            # VirtualDevices trait and backend detection
-  l3o-daemon/              # l3od (engine process)
+  l3o-dsp/                 # Processor trait, Gain, effects, chains, analysis
+  l3o-io/                  # cpal playback, flexaudio capture, render graph
+  l3o-engine/              # buses -> Monitor/Stream mix routing, controls
+  l3o-platform/            # backend detection
+  l3o-pw/                  # PipeWire sink lifecycle (Phase 3, tests red)
+  l3o-daemon/              # l3od: engine process, IPC v2, config, presets
   l3o-cli/                 # l3o (CLI and smoke tests)
+  l3o-gui/                 # l3o-gui: egui client over the daemon socket
 xtask/                     # workspace automation
 .github/workflows/ci.yml   # CI
 ```
@@ -399,16 +412,16 @@ null sink or an inactive profile.
 
 ## Roadmap
 
-| Phase | Scope | Status |
-|---|---|---|
-| M0 | Workspace, dev shell, device/process discovery, test tone | **Done** |
-| M1 | Real-time engine: capture → mix → output, rings, drift, hotplug | **Code done** — hardware QA pending |
-| M2 | DSP v1: EQ, compressor, gate, limiter, mic chain | **Code done** — reference-tolerance QA pending |
-| M3 | Linux routing: null sinks per bus, app rules, `L3O Stream` | Planned |
-| M4 | Streamer Mode UI: sends, mutes, presets, shortcuts | Planned |
-| M5 | Daemon/IPC, packaging, NixOS module, Linux release | Planned |
-| M6 | macOS: process taps, CoreAudio, notarization | Planned |
-| M7 | Windows: process loopback, routing, driver decision | Planned |
+| Phase | Scope                                                           | Status                                         |
+| ----- | --------------------------------------------------------------- | ---------------------------------------------- |
+| M0    | Workspace, dev shell, device/process discovery, test tone       | **Done**                                       |
+| M1    | Real-time engine: capture → mix → output, rings, drift, hotplug | **Code done** — hardware QA pending            |
+| M2    | DSP v1: EQ, compressor, gate, limiter, mic chain                | **Code done** — reference-tolerance QA pending |
+| M3    | Linux routing: null sinks per bus, app rules, `L3O Stream`      | Planned                                        |
+| M4    | Streamer Mode UI: sends, mutes, presets, shortcuts              | Planned                                        |
+| M5    | Daemon/IPC, packaging, NixOS module, Linux release              | Planned                                        |
+| M6    | macOS: process taps, CoreAudio, notarization                    | Planned                                        |
+| M7    | Windows: process loopback, routing, driver decision             | Planned                                        |
 
 ---
 
