@@ -142,8 +142,11 @@ fn attach_polled_source(
     bus: BusId,
     stop: &Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, IoError> {
+    // Denoise is a source-level stage; the Noop fallback reports
+    // "unavailable" until a realtime denoiser lands (see
+    // l3o_dsp::denoise).
     let mut producer = graph
-        .attach_source(bus, 2, CANONICAL_SAMPLE_RATE, 32, 8192)
+        .attach_source_plain(bus, 2, CANONICAL_SAMPLE_RATE, 32, 8192)
         .map_err(|err| IoError::UnsupportedFormat(err.to_string()))?;
     let stop = Arc::clone(stop);
     Ok(std::thread::spawn(move || {

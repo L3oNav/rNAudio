@@ -6,3 +6,11 @@ license.workspace = true
 
 [dependencies]
 l3o-core = { path = "../l3o-core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "dsp"
+harness = false

@@ -3,6 +3,29 @@
 //! Every [`Processor`] is designed to run inside the audio callback: no
 //! allocation, no locking and no panics on the hot path.
 
+pub mod analysis;
+pub mod smooth;
+
+mod biquad;
+mod chain;
+mod deesser;
+mod dynamics;
+mod eq;
+mod limiter;
+mod stereo;
+
+pub mod denoise;
+
+pub use biquad::{Biquad, BiquadCoeffs, BiquadKind};
+pub use chain::{Chain, ChainError};
+pub use deesser::DeEsser;
+pub use denoise::{Denoiser, NoopDenoiser};
+pub use dynamics::{Compressor, Gate};
+pub use eq::ParametricEq;
+pub use limiter::LookaheadLimiter;
+pub use smooth::Smoothed;
+pub use stereo::{Balance, Pan, Width};
+
 /// An interleaved block of `f32` samples.
 #[derive(Debug)]
 pub struct AudioBlock<'a> {
@@ -44,32 +67,24 @@ pub trait Processor: Send {
 /// configured duration (5–20 ms in engine use), so there is never a
 /// per-sample discontinuity.
 pub struct Gain {
-    current: f32,
-    target: f32,
-    step: f32,
-    ramp_frames: f32,
+    gain: Smoothed,
 }
 
 impl Gain {
     /// `smoothing_ms` is the ramp duration from old to new value.
     pub fn new(sample_rate: u32, smoothing_ms: f32) -> Self {
-        let mut gain = Self {
-            current: 1.0,
-            target: 1.0,
-            step: 0.0,
-            ramp_frames: 1.0,
-        };
-        gain.set_smoothing(sample_rate, smoothing_ms);
-        gain
+        let ramp_frames = (smoothing_ms.max(0.1) / 1000.0 * sample_rate as f32)
+            .ceil()
+            .max(1.0) as usize;
+        Self {
+            gain: Smoothed::new(1.0, ramp_frames).with_ramp(ramp_frames),
+        }
     }
 
-    fn set_smoothing(&mut self, sample_rate: u32, smoothing_ms: f32) {
-        self.ramp_frames = (smoothing_ms.max(0.1) / 1000.0 * sample_rate as f32).max(1.0);
-        self.update_step();
-    }
-
-    fn update_step(&mut self) {
-        self.step = (self.target - self.current) / self.ramp_frames;
+    fn ramp_frames(&self, sample_rate: u32) -> usize {
+        (smooth::DEFAULT_RAMP_MS / 1000.0 * sample_rate as f32)
+            .ceil()
+            .max(1.0) as usize
     }
 
     pub fn set_gain_db(&mut self, db: f32) {
@@ -77,12 +92,11 @@ impl Gain {
     }
 
     pub fn set_target(&mut self, linear: f32) {
-        self.target = linear.clamp(0.0, 16.0);
-        self.update_step();
+        self.gain.set_target(linear.clamp(0.0, 16.0));
     }
 
     pub fn current(&self) -> f32 {
-        self.current
+        self.gain.current()
     }
 }
 
@@ -92,35 +106,30 @@ impl Processor for Gain {
     }
 
     fn prepare(&mut self, sample_rate: u32, _max_block_frames: usize) {
-        self.set_smoothing(sample_rate, 10.0);
+        let ramp = self.ramp_frames(sample_rate);
+        self.gain = self.gain.with_ramp(ramp);
     }
 
     fn process(&mut self, block: &mut AudioBlock<'_>) {
-        if self.step == 0.0 {
-            if self.current != 1.0 {
+        if self.gain.settled() {
+            let current = self.gain.current();
+            if current != 1.0 {
                 for sample in block.data.iter_mut() {
-                    *sample *= self.current;
+                    *sample *= current;
                 }
             }
             return;
         }
-
-        let limit = self.step.abs();
         for frame in block.data.chunks_mut(block.channels) {
-            let diff = self.target - self.current;
-            self.current += diff.clamp(-limit, limit);
-            if self.current == self.target {
-                self.step = 0.0;
-            }
+            let g = self.gain.advance();
             for sample in frame {
-                *sample *= self.current;
+                *sample *= g;
             }
         }
     }
 
     fn reset(&mut self) {
-        self.current = self.target;
-        self.step = 0.0;
+        self.gain.snap();
     }
 }
 

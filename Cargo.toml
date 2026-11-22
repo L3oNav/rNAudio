@@ -6,6 +6,7 @@ members = [
   "crates/l3o-io",
   "crates/l3o-engine",
   "crates/l3o-platform",
+  "crates/l3o-pw",
   "crates/l3o-daemon",
   "crates/l3o-cli",
   "xtask",
@@ -33,6 +34,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Real-time plumbing (wired up in M1)
 rtrb = "0.3"
+
+# Linux audio routing (Phase 3)
+pipewire = "0.10"
 rubato = "3"
 
 # Reviewed MIT fork of flexaudio-core 0.8.1 with ringbuf bumped from the

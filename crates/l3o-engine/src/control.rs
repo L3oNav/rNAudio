@@ -10,7 +10,7 @@ pub const CONTROL_QUEUE_CAPACITY: usize = 64;
 
 /// One complete control change. Messages are values, so the engine applies
 /// each one atomically at a block boundary.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Control {
     /// Set a bus channel gain and mute.
     SetBusGain {
@@ -22,6 +22,18 @@ pub enum Control {
     SetBusSend { id: BusId, mix: MixId, send: Send },
     /// Replace the whole master section.
     SetMaster { master: Master },
+    /// Whole-chain bypass for one bus (bit-exact pass-through when on).
+    SetChainBypass { id: BusId, bypassed: bool },
+    /// Bypass a single effect in a bus chain.
+    SetEffectBypass {
+        id: BusId,
+        index: u16,
+        bypassed: bool,
+    },
+    /// Reorder a bus chain; `order` must be a permutation of 0..chain len.
+    ReorderChain { id: BusId, order: Vec<u16> },
+    /// Reset every effect's state in a bus chain.
+    ResetChain { id: BusId },
 }
 
 /// Why a control message was rejected before reaching the engine.
@@ -89,6 +101,27 @@ fn validate(control: &Control) -> Result<(), ControlError> {
             check("master monitor gain", master.monitor_gain_db)?;
             check("master stream gain", master.stream_gain_db)
         }
+        Control::SetChainBypass { .. } | Control::ResetChain { .. } => Ok(()),
+        Control::SetEffectBypass { index, .. } => {
+            if *index < l3o_core::MAX_CHAIN_EFFECTS as u16 {
+                Ok(())
+            } else {
+                Err(ControlError::Invalid(format!("effect index {index}")))
+            }
+        }
+        Control::ReorderChain { order, .. } => {
+            let mut seen = [false; l3o_core::MAX_CHAIN_EFFECTS];
+            for &i in order {
+                let i = i as usize;
+                if i >= l3o_core::MAX_CHAIN_EFFECTS || seen[i] {
+                    return Err(ControlError::Invalid(format!(
+                        "reorder must permute 0..chain len, got {order:?}"
+                    )));
+                }
+                seen[i] = true;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -140,6 +173,27 @@ mod tests {
             }),
             Err(ControlError::QueueFull)
         ));
+    }
+
+    #[test]
+    fn chain_controls_are_validated() {
+        let (mut sender, _receiver) = control_queue();
+        let bad = Control::ReorderChain {
+            id: BusId(0),
+            order: vec![0, 0],
+        };
+        assert!(matches!(sender.send(bad), Err(ControlError::Invalid(_))));
+        let bad = Control::SetEffectBypass {
+            id: BusId(0),
+            index: 99,
+            bypassed: true,
+        };
+        assert!(matches!(sender.send(bad), Err(ControlError::Invalid(_))));
+        let good = Control::ReorderChain {
+            id: BusId(0),
+            order: vec![1, 0],
+        };
+        assert_eq!(sender.send(good), Ok(()));
     }
 
     #[test]

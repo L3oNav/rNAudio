@@ -19,6 +19,7 @@ pub use graph::{
     CaptureChunk, RenderGraph, RenderStats, RenderStatsSnapshot, SourceSnapshot, SourceTelemetry,
     chunk_queue,
 };
+pub use l3o_dsp::denoise::{DenoiseStatus, Denoiser, NoopDenoiser};
 pub use output::{
     OutputDeviceInfo, OutputSummary, describe_output, list_output_devices, play_tone,
 };

@@ -6,7 +6,7 @@
 //! through the smoothed `Gain` node, so no control produces a click.
 
 use l3o_core::{Bus, BusId, MAX_CHANNELS, Master, MixId, Preset, PresetError, Send};
-use l3o_dsp::{AudioBlock, Gain, Processor};
+use l3o_dsp::{AudioBlock, Chain, Gain, Processor};
 
 use crate::control::{Control, ControlReceiver, ControlSender, control_queue};
 
@@ -53,6 +53,7 @@ impl MixAccumulator {
 struct BusRuntime {
     bus: Bus,
     gain: Gain,
+    chain: Chain,
     send_monitor: Gain,
     send_stream: Gain,
 }
@@ -83,6 +84,9 @@ impl Engine {
             .map(|bus| BusRuntime {
                 bus: bus.clone(),
                 gain: Gain::new(sample_rate, 10.0),
+                // Chain construction allocates; it happens at engine build
+                // time, never on the render path (control ops are alloc-free).
+                chain: Chain::new(&bus.effects).expect("preset validation"),
                 send_monitor: Gain::new(sample_rate, 10.0),
                 send_stream: Gain::new(sample_rate, 10.0),
             })
@@ -171,6 +175,47 @@ impl Engine {
                 }
             }
             Control::SetMaster { master } => self.apply_master(&master),
+            Control::SetChainBypass { id, bypassed } => {
+                if let Some(runtime) = self.bus_mut(id) {
+                    runtime.chain.set_bypassed(bypassed);
+                } else {
+                    self.ignored_controls += 1;
+                }
+            }
+            Control::SetEffectBypass {
+                id,
+                index,
+                bypassed,
+            } => {
+                if let Some(runtime) = self.bus_mut(id) {
+                    if runtime
+                        .chain
+                        .set_effect_bypassed(index as usize, bypassed)
+                        .is_err()
+                    {
+                        self.ignored_controls += 1;
+                    }
+                } else {
+                    self.ignored_controls += 1;
+                }
+            }
+            Control::ReorderChain { id, order } => {
+                if let Some(runtime) = self.bus_mut(id) {
+                    let order: Vec<usize> = order.iter().map(|&i| i as usize).collect();
+                    if runtime.chain.reorder(&order).is_err() {
+                        self.ignored_controls += 1;
+                    }
+                } else {
+                    self.ignored_controls += 1;
+                }
+            }
+            Control::ResetChain { id } => {
+                if let Some(runtime) = self.bus_mut(id) {
+                    runtime.chain.reset();
+                } else {
+                    self.ignored_controls += 1;
+                }
+            }
         }
     }
 
@@ -179,6 +224,11 @@ impl Engine {
     }
 
     /// Re-applies gains that may have changed on the UI thread.
+    ///
+    /// shortcut: if the preset changed a bus's *effect structure* (not just
+    /// gains), the chain is rebuilt here, which allocates. Gain/send/master
+    /// updates stay allocation-free. Remove by double-buffering chains when
+    /// preset editing lands in P4.
     pub fn apply_preset(&mut self, preset: &Preset) {
         for runtime in &mut self.buses {
             if let Some(bus) = preset.bus(runtime.bus.id) {
@@ -195,6 +245,15 @@ impl Engine {
         self.apply_master(&preset.master);
     }
 
+    /// Aggregate chain latency per bus, keyed by bus id. Chains report the
+    /// simple sum of member latencies; buses without effects report 0.
+    pub fn chain_latency_frames(&self) -> Vec<(BusId, usize)> {
+        self.buses
+            .iter()
+            .map(|runtime| (runtime.bus.id, runtime.chain.latency_frames()))
+            .collect()
+    }
+
     fn apply_master(&mut self, master: &Master) {
         self.master_monitor
             .set_target(master.linear_gain(MixId::Monitor));
@@ -205,6 +264,7 @@ impl Engine {
     pub fn prepare(&mut self, max_block_frames: usize) {
         for runtime in &mut self.buses {
             runtime.gain.prepare(self.sample_rate, max_block_frames);
+            runtime.chain.prepare(self.sample_rate, max_block_frames);
             runtime
                 .send_monitor
                 .prepare(self.sample_rate, max_block_frames);
@@ -239,6 +299,7 @@ impl Engine {
 
         let mut block = AudioBlock::new(input, channels, sample_rate);
         runtime.gain.process(&mut block);
+        runtime.chain.process(&mut block);
 
         // Send gains run through the smoothed nodes too; a scratch copy keeps
         // the two mixes independent without allocating on the render path.

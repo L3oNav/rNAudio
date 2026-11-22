@@ -30,9 +30,16 @@ What works today:
   ringbuf 0.6; `cargo deny check` is green with no suppressions.
 - 60+ tests, clippy-clean, formatted, CI runs fmt/clippy/tests/coverage/deny.
 
-Not implemented yet: per-bus effect chains, virtual sinks and per-app routing,
-GUI, packaging, macOS/Windows backends. Real-hardware smoke and soak runs are
-tracked in `docs/phase1-qa.md`. See [Roadmap](#roadmap).
+Built-in DSP (Phase 2): serializable per-bus effect chains (bypass, reorder,
+reset — allocation-free), parametric EQ with HP/LP, pan/balance/width,
+compressor, gate, lookahead limiter, LR-crossover de-esser, BS.1770 loudness
+analysis, and criterion benchmarks. The mic bus ships with the MVP chain
+(gate → EQ → compressor → de-esser → limiter); denoise reports a controlled
+"unavailable" fallback until a realtime denoiser lands. See `docs/dsp.md`.
+
+Not implemented yet: virtual sinks and per-app routing, GUI, packaging,
+macOS/Windows backends. Real-hardware smoke and soak runs are tracked in
+`docs/phase1-qa.md`. See [Roadmap](#roadmap).
 
 ---
 
@@ -396,7 +403,7 @@ null sink or an inactive profile.
 |---|---|---|
 | M0 | Workspace, dev shell, device/process discovery, test tone | **Done** |
 | M1 | Real-time engine: capture → mix → output, rings, drift, hotplug | **Code done** — hardware QA pending |
-| M2 | DSP v1: EQ, compressor, gate, limiter, mic chain | Planned |
+| M2 | DSP v1: EQ, compressor, gate, limiter, mic chain | **Code done** — reference-tolerance QA pending |
 | M3 | Linux routing: null sinks per bus, app rules, `L3O Stream` | Planned |
 | M4 | Streamer Mode UI: sends, mutes, presets, shortcuts | Planned |
 | M5 | Daemon/IPC, packaging, NixOS module, Linux release | Planned |

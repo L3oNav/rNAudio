@@ -1,0 +1,14 @@
+[package]
+name = "l3o-pw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pipewire.workspace = true
+l3o-core = { path = "../l3o-core" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use l3o_core::{BusId, CANONICAL_SAMPLE_RATE, MAX_CHANNELS};
 use l3o_engine::{Engine, MixAccumulator};
 
+use crate::Denoiser;
 use crate::convert::{ConvertError, LinearResampler, adapt_channels, to_device_samples};
 
 /// One chunk of captured audio, as delivered by the capture backend.
@@ -108,7 +109,7 @@ impl RenderStats {
 }
 
 /// Plain per-source view for IPC and tests.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SourceSnapshot {
     pub bus: u32,
     pub peak: f32,
@@ -118,6 +119,8 @@ pub struct SourceSnapshot {
     pub queue_fill: usize,
     /// Frames buffered in the source resampler.
     pub resampler_fill: usize,
+    /// Denoise state: "active" or "unavailable" (controlled fallback).
+    pub denoise: String,
 }
 
 /// Plain view of [`RenderStats`], safe to hand across IPC.
@@ -147,6 +150,9 @@ struct SourceSlot {
     block: Vec<f32>,
     filled: usize,
     telemetry: SourceTelemetry,
+    /// Source-level suppression (denoise). The Noop fallback reports
+    /// `Unavailable` so the fallback is visible in status output.
+    denoiser: Box<dyn Denoiser>,
 }
 
 impl SourceSlot {
@@ -303,6 +309,7 @@ impl RenderGraph {
                 stalled: t.stalled.load(Ordering::Relaxed) != 0,
                 queue_fill: t.queue_fill.load(Ordering::Relaxed),
                 resampler_fill: 0, // only known inside the callback
+                denoise: "unavailable".to_string(),
             })
             .collect()
     }
@@ -311,17 +318,19 @@ impl RenderGraph {
         &mut self.engine
     }
 
-    /// Attaches a capture source to a bus. Returns the producer end the
-    /// capture thread pushes [`CaptureChunk`]s into. Per-chunk channels and
-    /// rate come from each [`CaptureChunk`]; `source_rate` seeds the
-    /// resampler and `_source_channels` is reserved for future validation.
+    /// Attaches a capture source to a bus with noise suppression. Returns
+    /// the producer end the capture thread pushes [`CaptureChunk`]s into.
+    /// Per-chunk channels and rate come from each [`CaptureChunk`]; the
+    /// denoiser is applied to the assembled block before it reaches the
+    /// engine.
     pub fn attach_source(
         &mut self,
         bus: BusId,
-        _source_channels: usize,
+        source_channels: usize,
         source_rate: u32,
         queue_capacity: usize,
         staging_frames: usize,
+        denoiser: Box<dyn Denoiser>,
     ) -> Result<rtrb::Producer<CaptureChunk>, ConvertError> {
         let (producer, consumer) = chunk_queue(queue_capacity);
         self.sources.push(SourceSlot {
@@ -337,8 +346,31 @@ impl RenderGraph {
             block: vec![0.0; self.block_frames * MAX_CHANNELS],
             filled: 0,
             telemetry: SourceTelemetry::default(),
+            denoiser,
         });
+        let _ = source_channels;
         Ok(producer)
+    }
+
+    /// Convenience: attach without suppression (status reports
+    /// "unavailable" — there is no denoiser to run).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_source_plain(
+        &mut self,
+        bus: BusId,
+        source_channels: usize,
+        source_rate: u32,
+        queue_capacity: usize,
+        staging_frames: usize,
+    ) -> Result<rtrb::Producer<CaptureChunk>, ConvertError> {
+        self.attach_source(
+            bus,
+            source_channels,
+            source_rate,
+            queue_capacity,
+            staging_frames,
+            Box::new(crate::NoopDenoiser),
+        )
     }
 
     /// Runs the mixer for one engine block and converts the monitor mix to
@@ -362,6 +394,7 @@ impl RenderGraph {
         // Borrow split: engine and sources are disjoint fields.
         let engine = &mut self.engine;
         for source in &mut self.sources {
+            source.denoiser.process(&mut source.block, MAX_CHANNELS);
             let mut block = std::mem::take(&mut source.block);
             engine.process(source.bus, &mut block, &mut self.accum);
             source.block = block;
@@ -436,6 +469,7 @@ impl RenderGraph {
                 stalled: s.telemetry.stalled.load(Ordering::Relaxed) != 0,
                 queue_fill: s.telemetry.queue_fill.load(Ordering::Relaxed),
                 resampler_fill: s.resampler.available(),
+                denoise: s.denoiser.status().as_str().to_string(),
             })
             .collect()
     }
@@ -515,7 +549,7 @@ mod tests {
     fn routes_capture_to_monitor_at_128_and_256() {
         for block in [128, 256] {
             let mut g = graph(block, 2);
-            let mut producer = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
+            let mut producer = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
             producer.push(dc_chunk(0.5, block, 2)).unwrap();
             let mut out = vec![0.0f32; block * 2];
             g.render(&mut out);
@@ -539,7 +573,7 @@ mod tests {
                 muted: false,
             })
             .unwrap();
-        let mut producer = g.attach_source(BusId(0), 2, SR, 16, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, SR, 16, 4096).unwrap();
         for _ in 0..6 {
             producer.push(dc_chunk(0.5, 128, 2)).unwrap();
         }
@@ -563,8 +597,8 @@ mod tests {
     #[test]
     fn sources_do_not_cross_buses() {
         let mut g = graph(128, 2);
-        let mut p0 = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
-        let mut p1 = g.attach_source(BusId(1), 2, SR, 8, 4096).unwrap();
+        let mut p0 = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut p1 = g.attach_source_plain(BusId(1), 2, SR, 8, 4096).unwrap();
         p0.push(dc_chunk(0.3, 128, 2)).unwrap();
         p1.push(dc_chunk(0.9, 128, 2)).unwrap();
         let mut out = vec![0.0f32; 128 * 2];
@@ -576,7 +610,7 @@ mod tests {
     #[test]
     fn mono_capture_is_duplicated_to_stereo() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 1, SR, 8, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 1, SR, 8, 4096).unwrap();
         producer.push(dc_chunk(0.4, 128, 1)).unwrap();
         let mut out = vec![0.0f32; 128 * 2];
         g.render(&mut out);
@@ -587,7 +621,7 @@ mod tests {
     #[test]
     fn non_canonical_source_rate_is_converted() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 2, 44_100, 8, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, 44_100, 8, 4096).unwrap();
         producer.push(dc_chunk(0.25, 441, 2)).unwrap();
         let mut out = vec![0.0f32; 128 * 2];
         g.render(&mut out);
@@ -601,7 +635,7 @@ mod tests {
     #[test]
     fn dry_source_renders_silence_and_counts_underflow() {
         let mut g = graph(128, 2);
-        g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
+        g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
         let mut out = vec![1.0f32; 128 * 2];
         g.render(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
@@ -612,7 +646,7 @@ mod tests {
     #[test]
     fn full_queue_reports_overflow_on_push() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 2, SR, 2, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, SR, 2, 4096).unwrap();
         producer.push(dc_chunk(0.1, 128, 2)).unwrap();
         producer.push(dc_chunk(0.1, 128, 2)).unwrap();
         // Third push exceeds capacity; the capture side must drop and count.
@@ -625,8 +659,8 @@ mod tests {
     #[test]
     fn starved_source_recovers_and_never_affects_others() {
         let mut g = graph(128, 2);
-        let mut p0 = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
-        let mut p1 = g.attach_source(BusId(1), 2, SR, 8, 4096).unwrap();
+        let mut p0 = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut p1 = g.attach_source_plain(BusId(1), 2, SR, 8, 4096).unwrap();
 
         let mut out = vec![0.0f32; 128 * 2];
 
@@ -661,7 +695,7 @@ mod tests {
     #[test]
     fn frame_gaps_are_zero_padded_not_propagated() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
         producer.push(dc_chunk(0.7, 40, 2)).unwrap(); // partial
         let mut out = vec![0.0f32; 128 * 2];
         g.render(&mut out);
@@ -682,8 +716,8 @@ mod tests {
         // 48 real frames every block disguised as canonical chunks. The
         // resampler must absorb the drift without unbounded growth.
         let mut g = graph(128, 2);
-        let mut slow = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
-        let mut fast = g.attach_source(BusId(1), 2, SR, 8, 4096).unwrap();
+        let mut slow = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut fast = g.attach_source_plain(BusId(1), 2, SR, 8, 4096).unwrap();
         let mut out = vec![0.0f32; 128 * 2];
         for block in 0..600 {
             // 600 blocks x 128 frames = 10 s of audio.
@@ -710,7 +744,7 @@ mod tests {
     #[test]
     fn telemetry_reports_peak_rms_and_callback_time() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
         producer.push(dc_chunk(0.5, 128, 2)).unwrap();
         let mut out = vec![0.0f32; 128 * 2];
         g.render(&mut out);
@@ -737,7 +771,7 @@ mod tests {
     #[test]
     fn partial_chunks_accumulate_into_a_block() {
         let mut g = graph(128, 2);
-        let mut producer = g.attach_source(BusId(0), 2, SR, 8, 4096).unwrap();
+        let mut producer = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
         for _ in 0..4 {
             producer.push(dc_chunk(0.2, 37, 2)).unwrap();
         }

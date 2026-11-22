@@ -5,8 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod effects;
 pub mod gain;
 
+pub use effects::{
+    EffectError, EffectSpec, EqBand, EqFilter, MAX_CHAIN_EFFECTS, mic_chain, validate_chain,
+};
 pub use gain::{db_to_linear, linear_to_db};
 
 /// Maximum supported per-bus/master gain, in dB.
@@ -123,6 +127,10 @@ pub struct Bus {
     pub gain_db: f32,
     pub muted: bool,
     pub sends: Sends,
+    /// Ordered built-in effects. Empty for most buses by default; the Mic
+    /// bus carries the MVP chain. `default` keeps old presets loadable.
+    #[serde(default)]
+    pub effects: Vec<EffectSpec>,
 }
 
 impl Bus {
@@ -133,6 +141,7 @@ impl Bus {
             gain_db: 0.0,
             muted: false,
             sends: Sends::default(),
+            effects: Vec::new(),
         }
     }
 
@@ -186,16 +195,18 @@ pub struct Preset {
 impl Preset {
     /// The default channel layout, modelled after Sonar's Streamer Mode.
     pub fn default_layout() -> Self {
+        let mut buses = vec![
+            Bus::new(0, "Game"),
+            Bus::new(1, "Chat"),
+            Bus::new(2, "Media"),
+            Bus::new(3, "Aux"),
+            Bus::new(4, "Mic"),
+            Bus::new(5, "System"),
+        ];
+        buses[4].effects = effects::mic_chain();
         Self {
             name: "Default".to_string(),
-            buses: vec![
-                Bus::new(0, "Game"),
-                Bus::new(1, "Chat"),
-                Bus::new(2, "Media"),
-                Bus::new(3, "Aux"),
-                Bus::new(4, "Mic"),
-                Bus::new(5, "System"),
-            ],
+            buses,
             master: Master::default(),
         }
     }
@@ -213,6 +224,7 @@ impl Preset {
             check_gain("bus gain", bus.gain_db)?;
             check_gain("monitor send", bus.sends.monitor.gain_db)?;
             check_gain("stream send", bus.sends.stream.gain_db)?;
+            effects::validate_chain(&bus.effects)?;
         }
         check_gain("master monitor gain", self.master.monitor_gain_db)?;
         check_gain("master stream gain", self.master.stream_gain_db)?;
@@ -243,6 +255,9 @@ pub enum PresetError {
 
     #[error("invalid gain: {0}")]
     InvalidGain(String),
+
+    #[error("invalid effect chain: {0}")]
+    InvalidEffects(#[from] EffectError),
 }
 
 impl Default for Preset {
@@ -260,6 +275,49 @@ mod tests {
         let preset = Preset::default();
         let names: Vec<_> = preset.buses.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["Game", "Chat", "Media", "Aux", "Mic", "System"]);
+    }
+
+    #[test]
+    fn default_layout_mic_bus_has_the_mvp_chain() {
+        let preset = Preset::default();
+        assert_eq!(preset.bus(BusId(4)).unwrap().effects.len(), 5);
+        assert!(preset.buses[0].effects.is_empty());
+        assert_eq!(preset.validate(), Ok(()));
+    }
+
+    #[test]
+    fn old_preset_json_without_effects_field_still_loads() {
+        let json = r#"{
+            "name": "Old",
+            "buses": [
+                {
+                    "id": 0,
+                    "name": "Game",
+                    "gain_db": 0.0,
+                    "muted": false,
+                    "sends": {
+                        "monitor": { "enabled": true, "gain_db": 0.0 },
+                        "stream": { "enabled": true, "gain_db": 0.0 }
+                    }
+                }
+            ],
+            "master": {
+                "monitor_gain_db": 0.0,
+                "stream_gain_db": 0.0,
+                "monitor_muted": false,
+                "stream_muted": false
+            }
+        }"#;
+        let preset: Preset = serde_json::from_str(json).unwrap();
+        assert!(preset.buses[0].effects.is_empty());
+        assert_eq!(preset.validate(), Ok(()));
+    }
+
+    #[test]
+    fn preset_with_invalid_effect_fails_validation() {
+        let mut preset = Preset::default();
+        preset.buses[0].effects = vec![EffectSpec::Pan { pan: 5.0 }];
+        assert!(preset.validate().is_err());
     }
 
     #[test]
