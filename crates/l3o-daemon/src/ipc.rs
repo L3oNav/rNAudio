@@ -1,21 +1,25 @@
-//! Versioned local IPC protocol between `l3od` and its clients.
+//! Versioned local IPC protocol between `l3od` and its clients (v2).
 //!
-//! One JSON object per line over a user-session Unix socket. Every request
-//! carries a protocol version and sequence number; every response is bounded
-//! by [`MAX_FRAME_BYTES`]. Malformed input is rejected before it reaches
-//! daemon state.
+//! One JSON object per line over a user-session Unix socket. Control
+//! requests get exactly one [`ResponseFrame`]; a connection that sends
+//! `Subscribe` additionally receives server-initiated [`PushFrame`]s at a
+//! capped rate (meters, status changes). Every frame is bounded by
+//! [`MAX_FRAME_BYTES`]; malformed input is rejected before it reaches
+//! daemon state. There is no compatibility promise across versions (P1.4
+//! limit); v1 clients receive a clean version error.
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped on every breaking protocol change. There is no compatibility
-/// promise across versions yet (P1.4 limit).
-pub const PROTOCOL_VERSION: u32 = 1;
+use crate::config::ConfigPatch;
 
-/// Maximum request/response size. Frames beyond this are rejected and the
-/// connection closes; no unbounded read exists.
-pub const MAX_FRAME_BYTES: usize = 4096;
+/// Bumped on every breaking protocol change.
+pub const PROTOCOL_VERSION: u32 = 2;
 
-/// How long a client may stay silent mid-request before the server gives up.
+/// Maximum request/response/push size. Frames beyond this are rejected and
+/// the connection closes; no unbounded read exists.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024;
+
+/// How long a client may stay silent mid-frame before the server gives up.
 pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One control operation. `serde(tag)` keeps the wire format explicit and
@@ -40,6 +44,70 @@ pub enum Request {
     SetMaster {
         master: l3o_core::Master,
     },
+    SetChainBypass {
+        id: u32,
+        bypassed: bool,
+    },
+    SetEffectBypass {
+        id: u32,
+        index: u16,
+        bypassed: bool,
+    },
+    ReorderChain {
+        id: u32,
+        order: Vec<u16>,
+    },
+    ResetChain {
+        id: u32,
+    },
+    /// Loads a stored preset into the running engine (or the next start).
+    LoadPreset {
+        name: String,
+    },
+    /// Stores the given preset under `name` (overwrite allowed).
+    SavePreset {
+        name: String,
+        preset: l3o_core::Preset,
+    },
+    ListPresets,
+    GetConfig,
+    SetConfig {
+        patch: ConfigPatch,
+    },
+    /// Switches this connection into push mode. The connection stays open
+    /// and receives [`PushFrame`]s; further control requests on it are
+    /// still answered normally.
+    Subscribe {
+        push: Vec<PushKind>,
+        rate_hz: u32,
+    },
+    /// Global panic: mute both mixes within one control transfer plus the
+    /// master gain ramp. Sticky until `PanicClear`; mutating requests are
+    /// rejected while panicked so stale UI state cannot unmute.
+    Panic,
+    PanicClear,
+    /// "Hear the stream": monitor output carries the post-master Stream mix.
+    HearStream {
+        enabled: bool,
+    },
+}
+
+/// What a subscription delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushKind {
+    /// Per-bus peak/RMS and render health, at the subscribed rate.
+    Meters,
+    /// Engine-state changes (running/stopped/failed, panicked).
+    Status,
+}
+
+/// Payload of a successful response that is not a plain status report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResultBody {
+    PresetList { names: Vec<String> },
+    Config { config: crate::config::Config },
 }
 
 /// Engine state as reported to clients. Carries no device names or paths.
@@ -51,11 +119,14 @@ pub enum EngineState {
     Failed,
 }
 
-/// Response body for `Status`.
+/// Response body for `Status`. `panicked` and `hear_stream` are always
+/// present so a freshly connected client can render its controls correctly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
     pub engine: EngineState,
     pub protocol_version: u32,
+    pub panicked: bool,
+    pub hear_stream: bool,
     /// Present while the engine runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<l3o_io::RenderStatsSnapshot>,
@@ -70,6 +141,8 @@ impl StatusReport {
         Self {
             engine,
             protocol_version: PROTOCOL_VERSION,
+            panicked: false,
+            hear_stream: false,
             stats: None,
             sources: None,
             engine_latency_ms: None,
@@ -93,6 +166,8 @@ pub enum ErrorCode {
     EngineAlreadyRunning,
     EngineStartFailed,
     InvalidParameter,
+    /// Rejected because global panic is active; clear it first.
+    Panicked,
     Internal,
 }
 
@@ -104,15 +179,69 @@ pub struct RequestFrame {
     pub request: Request,
 }
 
+/// One line of server output: either the response to a request, or a
+/// server-initiated push on a subscribed connection. Clients demux by
+/// parsing as [`ServerFrame`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseFrame {
     pub version: u32,
     pub seq: u64,
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorReport>,
+}
+
+/// Server-initiated frame on a subscribed connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushFrame {
+    pub version: u32,
+    /// Server-side counter, unrelated to request `seq`.
+    pub push_seq: u64,
+    pub push: PushBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PushBody {
+    Meters {
+        sources: Vec<l3o_io::SourceSnapshot>,
+        stats: l3o_io::RenderStatsSnapshot,
+    },
+    Status {
+        engine: EngineState,
+        panicked: bool,
+        hear_stream: bool,
+    },
+}
+
+/// Client-side demux of a server line. `PushFrame` is tried first: it is
+/// distinguished by the required `push` key.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ServerFrame {
+    Push(PushFrame),
+    Response(Box<ResponseFrame>),
+}
+
+/// Validates a subscription request: non-empty, no duplicate kinds, rate
+/// within 1..=60 Hz.
+pub fn validate_subscribe(push: &[PushKind], rate_hz: u32) -> Result<(), WireError> {
+    if push.is_empty() {
+        return Err(WireError::Malformed);
+    }
+    let mut kinds = push.to_vec();
+    kinds.sort_by_key(|k| format!("{k:?}"));
+    kinds.dedup();
+    if kinds.len() != push.len() {
+        return Err(WireError::Malformed);
+    }
+    if rate_hz == 0 || rate_hz > 60 {
+        return Err(WireError::Malformed);
+    }
+    Ok(())
 }
 
 /// Errors the server can hit before a request exists. Converted into an
@@ -153,6 +282,16 @@ pub fn write_response(frame: &ResponseFrame) -> Result<Vec<u8>, WireError> {
     Ok(raw)
 }
 
+/// Serializes a push frame, refusing to produce an oversized frame.
+pub fn write_push(frame: &PushFrame) -> Result<Vec<u8>, WireError> {
+    let mut raw = serde_json::to_vec(frame).map_err(|_| WireError::Malformed)?;
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge);
+    }
+    raw.push(b'\n');
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn all_operations_round_trip() {
+    fn all_v2_operations_round_trip() {
         let ops = [
             Request::Ping,
             Request::Status,
@@ -194,6 +333,39 @@ mod tests {
             Request::SetMaster {
                 master: Master::default(),
             },
+            Request::SetChainBypass {
+                id: 1,
+                bypassed: true,
+            },
+            Request::SetEffectBypass {
+                id: 1,
+                index: 2,
+                bypassed: false,
+            },
+            Request::ReorderChain {
+                id: 1,
+                order: vec![1, 0, 2],
+            },
+            Request::ResetChain { id: 1 },
+            Request::LoadPreset {
+                name: "Default".into(),
+            },
+            Request::SavePreset {
+                name: "Default".into(),
+                preset: l3o_core::Preset::default(),
+            },
+            Request::ListPresets,
+            Request::GetConfig,
+            Request::SetConfig {
+                patch: crate::config::ConfigPatch::default(),
+            },
+            Request::Subscribe {
+                push: vec![PushKind::Meters],
+                rate_hz: 30,
+            },
+            Request::Panic,
+            Request::PanicClear,
+            Request::HearStream { enabled: true },
         ];
         for op in ops {
             let parsed = parse_request(&serde_json::to_vec(&frame(op.clone())).unwrap()).unwrap();
@@ -208,6 +380,9 @@ mod tests {
             parse_request(wrong_version),
             Err(WireError::Malformed)
         ));
+        // v1 frames are rejected under v2.
+        let v1 = br#"{"version":1,"seq":1,"op":"ping"}"#;
+        assert!(matches!(parse_request(v1), Err(WireError::Malformed)));
         assert!(matches!(
             parse_request(b"not json at all"),
             Err(WireError::Malformed)
@@ -216,12 +391,67 @@ mod tests {
             parse_request(&vec![b'{'; MAX_FRAME_BYTES + 1]),
             Err(WireError::FrameTooLarge)
         ));
-        // Unknown op is a schema error at parse time.
-        let unknown_op = br#"{"version":1,"seq":1,"op":"delete_everything"}"#;
+        let unknown_op = br#"{"version":2,"seq":1,"op":"delete_everything"}"#;
         assert!(matches!(
             parse_request(unknown_op),
             Err(WireError::Malformed)
         ));
+    }
+
+    #[test]
+    fn subscribe_validation() {
+        assert!(validate_subscribe(&[], 30).is_err());
+        assert!(validate_subscribe(&[PushKind::Meters], 0).is_err());
+        assert!(validate_subscribe(&[PushKind::Meters], 61).is_err());
+        assert!(validate_subscribe(&[PushKind::Meters, PushKind::Meters], 30).is_err());
+        assert!(validate_subscribe(&[PushKind::Meters, PushKind::Status], 60).is_ok());
+        assert!(validate_subscribe(&[PushKind::Status], 1).is_ok());
+    }
+
+    #[test]
+    fn server_frame_demux_pushes_and_responses() {
+        let push = PushFrame {
+            version: PROTOCOL_VERSION,
+            push_seq: 3,
+            push: PushBody::Status {
+                engine: EngineState::Running,
+                panicked: false,
+                hear_stream: true,
+            },
+        };
+        let line = write_push(&push).unwrap();
+        let parsed: ServerFrame = serde_json::from_slice(line.trim_ascii()).unwrap();
+        assert_eq!(parsed, ServerFrame::Push(push));
+
+        let response = ResponseFrame {
+            version: PROTOCOL_VERSION,
+            seq: 9,
+            ok: true,
+            status: Some(StatusReport::bare(EngineState::Stopped)),
+            result: None,
+            error: None,
+        };
+        let line = write_response(&response).unwrap();
+        let parsed: ServerFrame = serde_json::from_slice(line.trim_ascii()).unwrap();
+        assert_eq!(parsed, ServerFrame::Response(Box::new(response)));
+    }
+
+    #[test]
+    fn result_bodies_round_trip_and_stay_bounded() {
+        let result = ResultBody::PresetList {
+            names: vec!["a".into(); 64],
+        };
+        let response = ResponseFrame {
+            version: PROTOCOL_VERSION,
+            seq: 1,
+            ok: true,
+            status: Some(StatusReport::bare(EngineState::Stopped)),
+            result: Some(result.clone()),
+            error: None,
+        };
+        let line = write_response(&response).unwrap();
+        let parsed: ResponseFrame = serde_json::from_slice(line.trim_ascii()).unwrap();
+        assert_eq!(parsed.result, Some(result));
     }
 
     #[test]
@@ -241,6 +471,7 @@ mod tests {
             seq: 1,
             ok: false,
             status: None,
+            result: None,
             error: Some(ErrorReport {
                 code: ErrorCode::Internal,
                 message: "x".repeat(MAX_FRAME_BYTES),

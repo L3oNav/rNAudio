@@ -31,14 +31,8 @@ fn creates_all_seven_sinks_and_is_idempotent() {
         "second ensure must reuse: {second:?}"
     );
     assert_eq!(
-        first
-            .iter()
-            .map(|s| s.node_id)
-            .collect::<Vec<_>>(),
-        second
-            .iter()
-            .map(|s| s.node_id)
-            .collect::<Vec<_>>(),
+        first.iter().map(|s| s.node_id).collect::<Vec<_>>(),
+        second.iter().map(|s| s.node_id).collect::<Vec<_>>(),
         "ids must be stable across idempotent ensures"
     );
 }
@@ -64,10 +58,7 @@ fn cleanup_removes_only_owned_nodes() {
 
     let foreign_survived = after.iter().any(|n| n.name == "L3O Game");
     assert!(foreign_survived, "foreign node must survive cleanup");
-    let owned_left = after
-        .iter()
-        .filter(|n| n.instance.is_some())
-        .count();
+    let owned_left = after.iter().filter(|n| n.instance.is_some()).count();
     assert_eq!(owned_left, 0, "no owned nodes may remain");
     assert!(
         before.iter().any(|n| n.name == "L3O-Test-Driver"),
@@ -149,22 +140,17 @@ fn absence_check() -> i32 {
 
 /// Creates a foreign `L3O Game` node (no l3o tags) via pw-cli when present.
 fn create_foreign_sink(runtime_dir: &std::path::Path) {
-    let Ok(which) = std::process::Command::new("which")
-        .arg("pw-cli")
-        .output()
-    else {
+    let Ok(which) = std::process::Command::new("which").arg("pw-cli").output() else {
         return;
     };
     let path = String::from_utf8_lossy(&which.stdout).trim().to_string();
     if path.is_empty() {
         return;
     }
-    let make_node = format!(
-        "s = pw.create('spa-node-factory', {{ 'factory.name': 'support/null-audio-sink', \
-         'node.name': 'L3O Game', 'media.class': 'Audio/Sink' }})"
-    );
+    let make_node = "s = pw.create('spa-node-factory', { 'factory.name': 'support/null-audio-sink', \
+         'node.name': 'L3O Game', 'media.class': 'Audio/Sink' }})";
     let _ = std::process::Command::new(path)
-        .args(["-m", &make_node])
+        .args(["-m", make_node])
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .output();
     std::thread::sleep(std::time::Duration::from_millis(300));

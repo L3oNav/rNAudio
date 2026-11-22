@@ -3,7 +3,7 @@
 //! Design (see `docs/rt-design.md`): bounded SPSC queue, validated before
 //! enqueue, drained once per block by the render thread.
 
-use l3o_core::{BusId, Master, MixId, Send};
+use l3o_core::{BusId, Master, MixId, Preset, Send};
 
 /// Capacity of the control queue. Full is a reported error, never a block.
 pub const CONTROL_QUEUE_CAPACITY: usize = 64;
@@ -34,6 +34,14 @@ pub enum Control {
     ReorderChain { id: BusId, order: Vec<u16> },
     /// Reset every effect's state in a bus chain.
     ResetChain { id: BusId },
+    /// Replace the whole mixer state with a preset. Gains apply at the next
+    /// block; changed effect chains rebuild (a documented, control-thread
+    /// allocation — see `Engine::apply_preset`).
+    ApplyPreset { preset: Preset },
+    /// Route the post-master Stream mix into the Monitor output ("hear the
+    /// stream"). The monitor master is bypassed while enabled and resumes
+    /// (smoothed) with its stored target when disabled.
+    SetHearStream { enabled: bool },
 }
 
 /// Why a control message was rejected before reaching the engine.
@@ -122,6 +130,10 @@ fn validate(control: &Control) -> Result<(), ControlError> {
             }
             Ok(())
         }
+        Control::ApplyPreset { preset } => preset
+            .validate()
+            .map_err(|e| ControlError::Invalid(e.to_string())),
+        Control::SetHearStream { .. } => Ok(()),
     }
 }
 

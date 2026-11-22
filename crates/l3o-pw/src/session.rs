@@ -194,9 +194,7 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
     let registry = match core.get_registry_rc() {
         Ok(r) => r,
         Err(e) => {
-            let _ = ready.send(Err(PwError::Operation(format!(
-                "cannot get registry: {e}"
-            ))));
+            let _ = ready.send(Err(PwError::Operation(format!("cannot get registry: {e}"))));
             return;
         }
     };
@@ -305,9 +303,7 @@ fn find_nodes(
             // Bind owned nodes so we can destroy them; foreign nodes stay
             // untouched and unbound.
             let proxy = if info.is_owned() {
-                registry_clone
-                    .bind::<pw::node::Node, _>(global)
-                    .ok()
+                registry_clone.bind::<pw::node::Node, _>(global).ok()
             } else {
                 None
             };
@@ -316,15 +312,13 @@ fn find_nodes(
         .register();
     roundtrip(mainloop, core)?;
     drop(listener);
-    let found = Rc::try_unwrap(found).map(|c| c.into_inner()).unwrap_or_default();
+    let found = Rc::try_unwrap(found)
+        .map(|c| c.into_inner())
+        .unwrap_or_default();
     Ok(found)
 }
 
-fn create_sink(
-    core: &pw::core::CoreRc,
-    target: BusTarget,
-    instance: &str,
-) -> Result<u32, PwError> {
+fn create_sink(core: &pw::core::CoreRc, target: BusTarget, instance: &str) -> Result<u32, PwError> {
     let props = pw::properties::properties! {
         "factory.name" => "support.null-audio-sink",
         *pw::keys::NODE_NAME => target.name(),
@@ -333,9 +327,7 @@ fn create_sink(
         tags::INSTANCE => instance,
         tags::BUS => target.bus_tag(),
     };
-    let node: pw::node::Node = core
-        .create_object("spa-node-factory", &props)
-        .map_err(op)?;
+    let node: pw::node::Node = core.create_object("spa-node-factory", &props).map_err(op)?;
     let id = node.upcast_ref().id();
     NODE_PROXIES.with(|map| map.borrow_mut().insert(id, node));
     Ok(id)
@@ -374,9 +366,9 @@ fn ensure_sinks(
 
     for target in ALL_TARGETS {
         let existing = find_nodes(mainloop, core, registry)?;
-        let owned = existing.iter().find(|n| {
-            n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance)
-        });
+        let owned = existing
+            .iter()
+            .find(|n| n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance));
         if let Some(node) = owned {
             results.push(SinkInfo {
                 target,
@@ -406,9 +398,7 @@ fn ensure_sinks(
         let created = find_nodes(mainloop, core, registry)?;
         let node = created
             .iter()
-            .find(|n| {
-                n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance)
-            })
+            .find(|n| n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance))
             .ok_or(PwError::NodeLost)?;
         results.push(SinkInfo {
             target,

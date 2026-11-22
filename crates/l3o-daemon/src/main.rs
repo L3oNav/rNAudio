@@ -7,8 +7,30 @@
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use l3o_daemon::config::DataDirs;
 use l3o_daemon::daemon::Daemon;
 use l3o_daemon::server;
+
+/// Optional command-line block-size override: `--block-frames 256`.
+fn block_frames_override() -> Option<usize> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--block-frames" {
+            if let Some(value) = args.next() {
+                match value.parse::<usize>() {
+                    Ok(n @ (128 | 256)) => return Some(n),
+                    _ => {
+                        eprintln!("error: --block-frames must be 128 or 256");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            eprintln!("error: --block-frames requires a value (128 or 256)");
+            std::process::exit(2);
+        }
+    }
+    None
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -31,6 +53,9 @@ fn main() -> ExitCode {
     };
     tracing::info!(socket = %path.display(), "l3od listening");
 
-    let daemon = Arc::new(Mutex::new(Daemon::new(128)));
+    let daemon = Arc::new(Mutex::new(Daemon::load(
+        block_frames_override(),
+        DataDirs::from_env(),
+    )));
     server::serve(listener, daemon)
 }

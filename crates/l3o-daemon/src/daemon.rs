@@ -1,26 +1,82 @@
-//! Daemon state: owns the engine lifecycle and answers control requests.
+//! Daemon state: owns the engine lifecycle, configuration, preset storage,
+//! and the streamer-mode flags (panic, hear-stream). Answers control
+//! requests; every mutation goes through one method so state can never be
+//! observed mid-transition.
 
+use l3o_core::{BusId, Master, Preset};
 use l3o_engine::{Control, ControlSender, Engine};
 use l3o_io::DeviceRun;
 
-use crate::ipc::{EngineState, ErrorCode, ErrorReport, Request, StatusReport, validate_gain_db};
+use crate::config::{Config, DataDirs};
+use crate::ipc::{
+    EngineState, ErrorCode, ErrorReport, Request, ResultBody, StatusReport, validate_gain_db,
+};
+use crate::presets::PresetStore;
 
 /// Everything the daemon owns. Lives behind a mutex; request handling is
-/// sequential, so the engine state can never be observed mid-transition.
+/// sequential per request, so the engine state can never be observed
+/// mid-transition.
 pub struct Daemon {
     run: Option<DeviceRun>,
     sender: Option<ControlSender>,
     failed: bool,
     block_frames: usize,
+    dirs: DataDirs,
+    config: Config,
+    store: PresetStore,
+    current_preset: Preset,
+    /// Sticky global-panic flag. While set, every audio-mutating request is
+    /// rejected with [`ErrorCode::Panicked`]; only `PanicClear` lifts it.
+    panicked: bool,
+    hear_stream: bool,
+    /// Last master the client asked for (or a loaded preset carried). Panic
+    /// mutes on top of it; `PanicClear` re-sends it verbatim.
+    last_master: Master,
 }
 
 impl Daemon {
+    /// Test-friendly daemon: isolated temp dirs, defaults everywhere, nothing
+    /// touches the user's real configuration.
     pub fn new(block_frames: usize) -> Self {
+        let dirs = DataDirs::temp("daemon");
+        Self::build(block_frames, dirs)
+    }
+
+    /// The production daemon: loads config from `dirs` (falling back to
+    /// defaults when the file is missing or malformed), honors an optional
+    /// command-line block-size override.
+    pub fn load(block_frames_override: Option<usize>, dirs: DataDirs) -> Self {
+        let config = match Config::load(&dirs.config_path()) {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::warn!(%err, "config load failed; running on defaults");
+                Config::default()
+            }
+        };
+        let block_frames = block_frames_override.unwrap_or(config.block_frames as usize);
+        Self::build_with_config(block_frames, dirs, config)
+    }
+
+    fn build(block_frames: usize, dirs: DataDirs) -> Self {
+        Self::build_with_config(block_frames, dirs, Config::default())
+    }
+
+    fn build_with_config(block_frames: usize, dirs: DataDirs, config: Config) -> Self {
+        let store = PresetStore::new(&dirs);
+        let current_preset = Preset::default();
+        let last_master = current_preset.master;
         Self {
             run: None,
             sender: None,
             failed: false,
             block_frames,
+            dirs,
+            config,
+            store,
+            current_preset,
+            panicked: false,
+            hear_stream: false,
+            last_master,
         }
     }
 
@@ -33,6 +89,8 @@ impl Daemon {
             EngineState::Stopped
         };
         let mut report = StatusReport::bare(engine);
+        report.panicked = self.panicked;
+        report.hear_stream = self.hear_stream;
         if let Some(run) = &self.run {
             report.stats = Some(run.stats());
             report.sources = Some(run.source_snapshots());
@@ -41,69 +99,210 @@ impl Daemon {
         report
     }
 
+    /// Current meter payload for subscribed connections.
+    pub fn meters(&self) -> (Vec<l3o_io::SourceSnapshot>, l3o_io::RenderStatsSnapshot) {
+        match &self.run {
+            Some(run) => (run.source_snapshots(), run.stats()),
+            None => (Vec::new(), Default::default()),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// Handles one validated request. Never panics; errors are client-safe.
-    pub fn handle(&mut self, request: Request) -> Result<StatusReport, ErrorReport> {
+    pub fn handle(
+        &mut self,
+        request: Request,
+    ) -> Result<(StatusReport, Option<ResultBody>), ErrorReport> {
         match request {
-            Request::Ping | Request::Status => Ok(self.status()),
+            Request::Ping | Request::Status => Ok((self.status(), None)),
             Request::EngineStart => self.start_engine(),
             Request::EngineStop => {
                 self.stop_engine();
-                Ok(self.status())
+                Ok((self.status(), None))
             }
             Request::SetBusGain { id, gain_db, muted } => {
+                self.gate_panic()?;
                 if !validate_gain_db(gain_db) {
                     return Err(err(ErrorCode::InvalidParameter, "gain out of range"));
                 }
+                self.known_bus(id)?;
                 self.send(Control::SetBusGain {
-                    id: l3o_core::BusId(id),
+                    id: BusId(id),
                     gain_db,
                     muted,
                 })
+                .map(|s| (s, None))
             }
             Request::SetBusSend { id, mix, send } => {
+                self.gate_panic()?;
                 if !validate_gain_db(send.gain_db) {
                     return Err(err(ErrorCode::InvalidParameter, "send gain out of range"));
                 }
+                self.known_bus(id)?;
                 self.send(Control::SetBusSend {
-                    id: l3o_core::BusId(id),
+                    id: BusId(id),
                     mix,
                     send,
                 })
+                .map(|s| (s, None))
             }
             Request::SetMaster { master } => {
+                self.gate_panic()?;
                 if !validate_gain_db(master.monitor_gain_db)
                     || !validate_gain_db(master.stream_gain_db)
                 {
                     return Err(err(ErrorCode::InvalidParameter, "master gain out of range"));
                 }
-                self.send(Control::SetMaster { master })
+                self.last_master = master;
+                self.send(Control::SetMaster { master }).map(|s| (s, None))
+            }
+            Request::SetChainBypass { id, bypassed } => {
+                self.gate_panic()?;
+                self.known_bus(id)?;
+                self.send(Control::SetChainBypass {
+                    id: BusId(id),
+                    bypassed,
+                })
+                .map(|s| (s, None))
+            }
+            Request::SetEffectBypass {
+                id,
+                index,
+                bypassed,
+            } => {
+                self.gate_panic()?;
+                self.known_bus(id)?;
+                self.send(Control::SetEffectBypass {
+                    id: BusId(id),
+                    index,
+                    bypassed,
+                })
+                .map(|s| (s, None))
+            }
+            Request::ReorderChain { id, order } => {
+                self.gate_panic()?;
+                self.known_bus(id)?;
+                self.send(Control::ReorderChain {
+                    id: BusId(id),
+                    order,
+                })
+                .map(|s| (s, None))
+            }
+            Request::ResetChain { id } => {
+                self.gate_panic()?;
+                self.known_bus(id)?;
+                self.send(Control::ResetChain { id: BusId(id) })
+                    .map(|s| (s, None))
+            }
+            Request::LoadPreset { name } => self.load_preset(&name),
+            Request::SavePreset { name, preset } => self.save_preset(&name, &preset),
+            Request::ListPresets => {
+                let names = self
+                    .store
+                    .list()
+                    .map_err(|e| err(ErrorCode::Internal, format!("cannot list presets: {e}")))?;
+                Ok((self.status(), Some(ResultBody::PresetList { names })))
+            }
+            Request::GetConfig => Ok((
+                self.status(),
+                Some(ResultBody::Config {
+                    config: self.config.clone(),
+                }),
+            )),
+            Request::SetConfig { patch } => {
+                self.config
+                    .apply_patch(patch)
+                    .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
+                self.block_frames = self.config.block_frames as usize;
+                if let Err(e) = self.config.save(&self.dirs.config_path()) {
+                    return Err(err(
+                        ErrorCode::Internal,
+                        format!("config applied but could not be saved: {e}"),
+                    ));
+                }
+                Ok((self.status(), None))
+            }
+            Request::Subscribe { .. } => Err(err(
+                ErrorCode::MalformedRequest,
+                "subscribe is handled by the server, not the daemon",
+            )),
+            Request::Panic => {
+                self.panicked = true;
+                if self.sender.is_some() {
+                    let master = Master {
+                        monitor_muted: true,
+                        stream_muted: true,
+                        ..self.last_master
+                    };
+                    self.send(Control::SetMaster { master })?;
+                }
+                Ok((self.status(), None))
+            }
+            Request::PanicClear => {
+                self.panicked = false;
+                if self.sender.is_some() {
+                    self.send(Control::SetMaster {
+                        master: self.last_master,
+                    })?;
+                }
+                Ok((self.status(), None))
+            }
+            Request::HearStream { enabled } => {
+                self.gate_panic()?;
+                self.hear_stream = enabled;
+                self.send(Control::SetHearStream { enabled })
+                    .map(|s| (s, None))
             }
         }
     }
 
-    fn start_engine(&mut self) -> Result<StatusReport, ErrorReport> {
+    fn start_engine(&mut self) -> Result<(StatusReport, Option<ResultBody>), ErrorReport> {
         if self.run.is_some() {
             return Err(err(ErrorCode::EngineAlreadyRunning, "engine is running"));
         }
         self.failed = false;
-        let preset = l3o_core::Preset::default();
-        let mut engine = Engine::new(&preset, l3o_core::CANONICAL_SAMPLE_RATE, 2)
+        let mut engine = Engine::new(&self.current_preset, l3o_core::CANONICAL_SAMPLE_RATE, 2)
             .map_err(|e| err(ErrorCode::EngineStartFailed, e.to_string()))?;
-        let sender = engine
+        let mut sender = engine
             .take_control_sender()
             .expect("fresh engine has a control sender");
-        match l3o_io::start_device_run(None, None, None, engine, self.block_frames) {
+        // A fresh engine starts from the preset's master; re-assert panic if
+        // it is active so a start can never unmute a panicked system.
+        if self.panicked {
+            sender
+                .send(Control::SetMaster {
+                    master: Master {
+                        monitor_muted: true,
+                        stream_muted: true,
+                        ..self.last_master
+                    },
+                })
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        }
+        if self.hear_stream {
+            sender
+                .send(Control::SetHearStream { enabled: true })
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        }
+        match l3o_io::start_device_run(
+            self.config.input_device.clone(),
+            None,
+            self.config.output_device.clone(),
+            engine,
+            self.block_frames,
+        ) {
             Ok(run) => {
                 self.run = Some(run);
                 self.sender = Some(sender);
-                Ok(self.status())
+                Ok((self.status(), None))
             }
             Err(e) => {
                 self.failed = true;
                 Err(err(
                     ErrorCode::EngineStartFailed,
-                    // The message names the device/API, not user data; still
-                    // keep it generic on the wire.
                     format!("audio devices unavailable: {e}"),
                 ))
             }
@@ -114,6 +313,38 @@ impl Daemon {
         self.sender = None;
         self.run = None;
         self.failed = false;
+    }
+
+    fn load_preset(
+        &mut self,
+        name: &str,
+    ) -> Result<(StatusReport, Option<ResultBody>), ErrorReport> {
+        self.gate_panic()?;
+        let preset = self
+            .store
+            .load(name)
+            .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
+        // Apply to a running engine first; commit local state only when the
+        // handoff succeeded so a rejected request changes nothing.
+        if self.sender.is_some() {
+            self.send(Control::ApplyPreset {
+                preset: preset.clone(),
+            })?;
+        }
+        self.current_preset = preset.clone();
+        self.last_master = preset.master;
+        Ok((self.status(), None))
+    }
+
+    fn save_preset(
+        &mut self,
+        name: &str,
+        preset: &Preset,
+    ) -> Result<(StatusReport, Option<ResultBody>), ErrorReport> {
+        self.store
+            .save_overwrite(name, preset)
+            .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
+        Ok((self.status(), None))
     }
 
     fn send(&mut self, control: Control) -> Result<StatusReport, ErrorReport> {
@@ -130,6 +361,26 @@ impl Daemon {
             }
         }
     }
+
+    fn gate_panic(&self) -> Result<(), ErrorReport> {
+        if self.panicked {
+            return Err(err(
+                ErrorCode::Panicked,
+                "global panic is active; send PanicClear first",
+            ));
+        }
+        Ok(())
+    }
+
+    fn known_bus(&self, id: u32) -> Result<(), ErrorReport> {
+        if self.current_preset.bus(BusId(id)).is_none() {
+            return Err(err(
+                ErrorCode::InvalidParameter,
+                format!("unknown bus id {id}"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn err(code: ErrorCode, message: impl Into<String>) -> ErrorReport {
@@ -142,10 +393,15 @@ fn err(code: ErrorCode, message: impl Into<String>) -> ErrorReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConfigPatch;
     use crate::ipc::PROTOCOL_VERSION;
 
     fn daemon() -> Daemon {
         Daemon::new(128)
+    }
+
+    fn ok_status(result: Result<(StatusReport, Option<ResultBody>), ErrorReport>) -> StatusReport {
+        result.unwrap().0
     }
 
     #[test]
@@ -154,6 +410,8 @@ mod tests {
         let status = d.status();
         assert_eq!(status.engine, EngineState::Stopped);
         assert_eq!(status.protocol_version, PROTOCOL_VERSION);
+        assert!(!status.panicked);
+        assert!(!status.hear_stream);
     }
 
     #[test]
@@ -194,10 +452,225 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unknown_bus_ids() {
+        let mut d = daemon();
+        let result = d.handle(Request::SetBusGain {
+            id: 42,
+            gain_db: 0.0,
+            muted: false,
+        });
+        assert!(matches!(
+            result,
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn stop_when_stopped_is_a_clean_noop() {
         let mut d = daemon();
-        let status = d.handle(Request::EngineStop).unwrap();
+        let status = ok_status(d.handle(Request::EngineStop));
         assert_eq!(status.engine, EngineState::Stopped);
+    }
+
+    #[test]
+    fn panic_is_sticky_and_blocks_mutations_until_cleared() {
+        let mut d = daemon();
+        // Not running: flag sets without a control send.
+        let status = ok_status(d.handle(Request::Panic));
+        assert!(status.panicked);
+
+        for request in [
+            Request::SetBusGain {
+                id: 0,
+                gain_db: -3.0,
+                muted: false,
+            },
+            Request::SetMaster {
+                master: Master::default(),
+            },
+            Request::HearStream { enabled: true },
+            Request::LoadPreset {
+                name: "Default".into(),
+            },
+        ] {
+            assert!(matches!(
+                d.handle(request),
+                Err(ErrorReport {
+                    code: ErrorCode::Panicked,
+                    ..
+                })
+            ));
+        }
+        // Non-mutating requests still work.
+        assert!(d.handle(Request::Status).is_ok());
+
+        let status = ok_status(d.handle(Request::PanicClear));
+        assert!(!status.panicked);
+        // Mutations flow again (engine still stopped: EngineNotRunning proves
+        // the panic gate lifted).
+        assert!(matches!(
+            d.handle(Request::SetBusGain {
+                id: 0,
+                gain_db: -1.0,
+                muted: true,
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::EngineNotRunning,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn panic_tracks_last_master_for_clear() {
+        let mut d = daemon();
+        d.last_master = Master {
+            monitor_gain_db: -6.0,
+            stream_gain_db: -12.0,
+            monitor_muted: false,
+            stream_muted: false,
+        };
+        let _ = d.handle(Request::Panic);
+        assert!(d.status().panicked);
+        let _ = d.handle(Request::PanicClear);
+        // last_master is untouched by panic: clear can restore it verbatim.
+        assert_eq!(d.last_master.monitor_gain_db, -6.0);
+        assert_eq!(d.last_master.stream_gain_db, -12.0);
+    }
+
+    #[test]
+    fn hear_stream_flag_flows_to_status() {
+        let mut d = daemon();
+        // Engine not running: the send fails, but the flag is sticky state
+        // that a later engine start must honor (covered in start_engine).
+        let result = d.handle(Request::HearStream { enabled: true });
+        assert!(matches!(
+            result,
+            Err(ErrorReport {
+                code: ErrorCode::EngineNotRunning,
+                ..
+            })
+        ));
+        assert!(d.status().hear_stream, "flag commits for the next start");
+    }
+
+    #[test]
+    fn preset_save_list_load_round_trip() {
+        let mut d = daemon();
+        let mut preset = Preset::default();
+        preset.bus_mut(BusId(1)).unwrap().gain_db = -9.0;
+        ok_status(d.handle(Request::SavePreset {
+            name: "stream".into(),
+            preset: preset.clone(),
+        }));
+        let (_, result) = d.handle(Request::ListPresets).unwrap();
+        let ResultBody::PresetList { names } = result.unwrap() else {
+            panic!("expected PresetList");
+        };
+        assert_eq!(names, vec!["stream".to_string()]);
+
+        ok_status(d.handle(Request::LoadPreset {
+            name: "stream".into(),
+        }));
+        assert_eq!(d.current_preset.bus(BusId(1)).unwrap().gain_db, -9.0);
+        assert_eq!(d.last_master, preset.master);
+
+        assert!(matches!(
+            d.handle(Request::LoadPreset {
+                name: "missing".into()
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn invalid_preset_name_is_rejected() {
+        let mut d = daemon();
+        assert!(matches!(
+            d.handle(Request::SavePreset {
+                name: "../evil".into(),
+                preset: Preset::default(),
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn get_config_returns_defaults_and_set_config_persists() {
+        let mut d = daemon();
+        let (_, result) = d.handle(Request::GetConfig).unwrap();
+        let ResultBody::Config { config } = result.unwrap() else {
+            panic!("expected Config");
+        };
+        assert_eq!(config, Config::default());
+
+        ok_status(d.handle(Request::SetConfig {
+            patch: ConfigPatch {
+                language: Some("es".into()),
+                block_frames: Some(256),
+                ..ConfigPatch::default()
+            },
+        }));
+        assert_eq!(d.block_frames, 256);
+        // Written to the daemon's (temp) config path and reloadable.
+        let reloaded = Config::load(&d.dirs.config_path()).unwrap();
+        assert_eq!(reloaded.language, "es");
+        assert_eq!(reloaded.block_frames, 256);
+
+        // A rejected patch changes nothing on disk or in memory.
+        let before = d.config.clone();
+        assert!(matches!(
+            d.handle(Request::SetConfig {
+                patch: ConfigPatch {
+                    language: Some("de".into()),
+                    ..ConfigPatch::default()
+                },
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+        assert_eq!(d.config, before);
+    }
+
+    #[test]
+    fn load_uses_config_defaults_when_file_is_missing() {
+        let dirs = DataDirs::temp("load-defaults");
+        let d = Daemon::load(None, dirs);
+        assert_eq!(d.block_frames, 128);
+        assert_eq!(d.config, Config::default());
+    }
+
+    #[test]
+    fn block_frames_override_wins_over_config() {
+        let dirs = DataDirs::temp("override");
+        std::fs::create_dir_all(&dirs.root).unwrap();
+        std::fs::write(
+            dirs.config_path(),
+            "schema_version = 1\nblock_frames = 256\nlanguage = \"en\"\nmeter_push_rate_hz = 30\n",
+        )
+        .unwrap();
+        let d = Daemon::load(Some(128), dirs);
+        assert_eq!(d.block_frames, 128);
+        let d2_dirs = DataDirs::temp("override2");
+        std::fs::create_dir_all(&d2_dirs.root).unwrap();
+        std::fs::write(
+            d2_dirs.config_path(),
+            "schema_version = 1\nblock_frames = 256\nlanguage = \"en\"\nmeter_push_rate_hz = 30\n",
+        )
+        .unwrap();
+        let d2 = Daemon::load(None, d2_dirs);
+        assert_eq!(d2.block_frames, 256);
     }
 
     // EngineStart on hardware-less CI returns EngineStartFailed and moves the

@@ -65,6 +65,8 @@ pub struct Engine {
     buses: Vec<BusRuntime>,
     master_monitor: Gain,
     master_stream: Gain,
+    /// "Hear the stream": monitor output carries the post-master Stream mix.
+    hear_stream: bool,
     scratch: Vec<f32>,
     controls: ControlReceiver,
     sender: Option<ControlSender>,
@@ -99,6 +101,7 @@ impl Engine {
             buses,
             master_monitor: Gain::new(sample_rate, 10.0),
             master_stream: Gain::new(sample_rate, 10.0),
+            hear_stream: false,
             scratch: Vec::new(),
             controls: receiver,
             sender: Some(sender),
@@ -216,6 +219,8 @@ impl Engine {
                     self.ignored_controls += 1;
                 }
             }
+            Control::ApplyPreset { preset } => self.apply_preset(&preset),
+            Control::SetHearStream { enabled } => self.hear_stream = enabled,
         }
     }
 
@@ -223,13 +228,15 @@ impl Engine {
         self.buses.iter_mut().find(|b| b.bus.id == id)
     }
 
-    /// Re-applies gains that may have changed on the UI thread.
+    /// Replaces the mixer state with a preset: per-bus gains and sends, the
+    /// master section, and each bus's effect chain.
     ///
-    /// shortcut: if the preset changed a bus's *effect structure* (not just
-    /// gains), the chain is rebuilt here, which allocates. Gain/send/master
-    /// updates stay allocation-free. Remove by double-buffering chains when
-    /// preset editing lands in P4.
+    /// shortcut: rebuilding a changed chain allocates on the control thread.
+    /// Preset application is an explicit, infrequent user action; per-block
+    /// gain/send/master controls remain allocation-free. Remove by
+    /// double-buffering chains if preset loads ever happen on a hot path.
     pub fn apply_preset(&mut self, preset: &Preset) {
+        let max_block_frames = self.scratch.len() / self.channels.max(1);
         for runtime in &mut self.buses {
             if let Some(bus) = preset.bus(runtime.bus.id) {
                 runtime.bus = bus.clone();
@@ -240,6 +247,10 @@ impl Engine {
                 runtime
                     .send_stream
                     .set_target(bus.sends.stream.linear_gain());
+                runtime.chain = Chain::new(&bus.effects).expect("preset validation");
+                if max_block_frames > 0 {
+                    runtime.chain.prepare(self.sample_rate, max_block_frames);
+                }
             }
         }
         self.apply_master(&preset.master);
@@ -319,12 +330,22 @@ impl Engine {
     }
 
     /// Applies the master gains. Call once per block, after all buses.
+    ///
+    /// With "hear the stream" enabled the monitor output carries the
+    /// post-master Stream mix instead of the Monitor mix, so the operator
+    /// hears exactly what the audience hears. The monitor master is not
+    /// processed while the tap is active; it keeps its stored target and
+    /// resumes (smoothed) on the next block after disable.
     pub fn finish(&mut self, out: &mut MixAccumulator) {
-        let mut monitor = AudioBlock::new(&mut out.monitor, self.channels, self.sample_rate);
-        self.master_monitor.process(&mut monitor);
-
         let mut stream = AudioBlock::new(&mut out.stream, self.channels, self.sample_rate);
         self.master_stream.process(&mut stream);
+
+        if self.hear_stream {
+            out.monitor.copy_from_slice(&out.stream);
+        } else {
+            let mut monitor = AudioBlock::new(&mut out.monitor, self.channels, self.sample_rate);
+            self.master_monitor.process(&mut monitor);
+        }
     }
 }
 
@@ -448,5 +469,158 @@ mod tests {
         let mut input = vec![1.0f32; 4];
         engine.process(BusId(99), &mut input, &mut out);
         assert!(out.monitor.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn hear_stream_taps_stream_mix_into_monitor() {
+        // Bus 0 feeds Monitor only, bus 1 feeds Stream only: the mixes are
+        // distinguishable, so the tap is observable sample-exactly.
+        let mut preset = Preset::default();
+        preset.bus_mut(BusId(0)).unwrap().sends.stream = Send::disabled();
+        preset.bus_mut(BusId(1)).unwrap().sends.monitor = Send::disabled();
+        let mut engine = engine(&preset);
+        engine.prepare(4);
+        let mut sender = engine.take_control_sender().unwrap();
+
+        let mut out = MixAccumulator::new(4, 2);
+        let mut a = vec![0.1f32; 8];
+        let mut b = vec![0.4f32; 8];
+        engine.process(BusId(0), &mut a, &mut out);
+        engine.process(BusId(1), &mut b, &mut out);
+
+        sender
+            .send(Control::SetHearStream { enabled: true })
+            .unwrap();
+        engine.drain_controls();
+        engine.finish(&mut out);
+        assert!(
+            out.monitor.iter().all(|s| (*s - 0.4).abs() < 1e-6),
+            "monitor must carry the stream mix while hearing the stream"
+        );
+
+        sender
+            .send(Control::SetHearStream { enabled: false })
+            .unwrap();
+        engine.drain_controls();
+        out.clear();
+        let mut a = vec![0.1f32; 8];
+        let mut b = vec![0.4f32; 8];
+        engine.process(BusId(0), &mut a, &mut out);
+        engine.process(BusId(1), &mut b, &mut out);
+        engine.finish(&mut out);
+        assert!(
+            out.monitor.iter().all(|s| (*s - 0.1).abs() < 1e-6),
+            "monitor master resumes after the tap turns off"
+        );
+    }
+
+    #[test]
+    fn hear_stream_disable_restores_changed_monitor_master_smoothly() {
+        let preset = Preset::default();
+        let mut engine = engine(&preset);
+        engine.prepare(4);
+        let mut sender = engine.take_control_sender().unwrap();
+        let mut out = MixAccumulator::new(4, 2);
+
+        sender
+            .send(Control::SetHearStream { enabled: true })
+            .unwrap();
+        // While the tap is on, a monitor-master change is stored, not heard.
+        sender
+            .send(Control::SetMaster {
+                master: Master {
+                    monitor_gain_db: -6.0,
+                    ..Master::default()
+                },
+            })
+            .unwrap();
+        engine.drain_controls();
+
+        let mut input = vec![0.25f32; 8];
+        engine.process(BusId(0), &mut input, &mut out);
+        engine.finish(&mut out);
+        let heard = out.monitor[0];
+        assert!(
+            (heard - 0.25).abs() < 1e-6,
+            "tap carries unmastered monitor"
+        );
+
+        sender
+            .send(Control::SetHearStream { enabled: false })
+            .unwrap();
+        engine.drain_controls();
+        // Converge the 10 ms master ramp: 480 frames at 4 frames/block.
+        for _ in 0..200 {
+            out.clear();
+            let mut input = vec![0.25f32; 8];
+            engine.process(BusId(0), &mut input, &mut out);
+            engine.finish(&mut out);
+        }
+        let expected = 0.25 * l3o_core::db_to_linear(-6.0);
+        assert!(
+            (out.monitor[0] - expected).abs() < 1e-3,
+            "stored monitor master applies (smoothed) after disable: {}",
+            out.monitor[0]
+        );
+    }
+
+    #[test]
+    fn apply_preset_replaces_gains_master_and_chains() {
+        let mut preset = Preset::default();
+        preset.bus_mut(BusId(0)).unwrap().effects = Vec::new();
+        let mut engine = engine(&preset);
+        engine.prepare(4);
+        let mut sender = engine.take_control_sender().unwrap();
+
+        let mut loaded = Preset::default();
+        loaded.bus_mut(BusId(0)).unwrap().gain_db = -12.0;
+        loaded.bus_mut(BusId(0)).unwrap().effects = l3o_core::mic_chain();
+        sender
+            .send(Control::ApplyPreset {
+                preset: loaded.clone(),
+            })
+            .unwrap();
+        // Bypass keeps the gain assertion independent of the chain's
+        // dynamics (a gate/compressor reshapes a DC probe unpredictably).
+        sender
+            .send(Control::SetChainBypass {
+                id: BusId(0),
+                bypassed: true,
+            })
+            .unwrap();
+        engine.drain_controls();
+
+        assert_eq!(
+            engine.chain_latency_frames(),
+            vec![
+                (BusId(0), engine_latency_of(&loaded)),
+                (BusId(1), 0),
+                (BusId(2), 0),
+                (BusId(3), 0),
+                (BusId(4), engine_latency_of(&loaded)),
+                (BusId(5), 0),
+            ]
+        );
+
+        let mut out = MixAccumulator::new(4, 2);
+        for _ in 0..200 {
+            out.clear();
+            let mut input = vec![0.5f32; 8];
+            engine.process(BusId(0), &mut input, &mut out);
+            engine.finish(&mut out);
+        }
+        let expected = 0.5 * l3o_core::db_to_linear(-12.0);
+        assert!(
+            (out.monitor[0] - expected).abs() < 1e-3,
+            "applied preset gain converged to {expected}, got {}",
+            out.monitor[0]
+        );
+    }
+
+    fn engine_latency_of(preset: &Preset) -> usize {
+        // The mic chain's total latency as the engine would report it.
+        let mut e = Engine::new(preset, SR, 2).unwrap();
+        e.prepare(4);
+        e.chain_latency_frames()[0].1
     }
 }

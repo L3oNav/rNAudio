@@ -84,7 +84,10 @@ fn spa_env(binary: &Path) -> Vec<(String, String)> {
     if let Some(prefix) = binary.parent().and_then(Path::parent) {
         let spa = prefix.join("lib/spa-0.2");
         if spa.is_dir() {
-            env.push(("SPA_PLUGIN_DIR".to_string(), spa.to_string_lossy().into_owned()));
+            env.push((
+                "SPA_PLUGIN_DIR".to_string(),
+                spa.to_string_lossy().into_owned(),
+            ));
         }
         let modules = prefix.join("lib/pipewire-0.3");
         if modules.is_dir() {
