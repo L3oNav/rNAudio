@@ -39,6 +39,38 @@ pub enum Event {
     ConnectionLost,
 }
 
+/// Keyboard shortcuts for primary workflows (accessibility). The mapping is
+/// pure so it is unit-testable; the egui layer translates `Key` events into
+/// these and skips them while a text field has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Tab(Tab),
+    ToggleHearStream,
+    TogglePanic,
+}
+
+/// Maps a key name (case-insensitive) + Ctrl modifier to a shortcut.
+/// Digits switch tabs; Ctrl+H toggles hear-the-stream; Ctrl+P toggles
+/// global panic (PanicClear when panicked, Panic otherwise).
+pub fn shortcut_for(key: &str, ctrl: bool) -> Option<Shortcut> {
+    let key = key.to_ascii_lowercase();
+    if ctrl {
+        match key.as_str() {
+            "h" => Some(Shortcut::ToggleHearStream),
+            "p" => Some(Shortcut::TogglePanic),
+            _ => None,
+        }
+    } else {
+        match key.as_str() {
+            "1" => Some(Shortcut::Tab(Tab::Mixer)),
+            "2" => Some(Shortcut::Tab(Tab::Rack)),
+            "3" => Some(Shortcut::Tab(Tab::Presets)),
+            "4" => Some(Shortcut::Tab(Tab::Settings)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GuiModel {
     pub conn: ConnState,
@@ -160,6 +192,29 @@ impl GuiModel {
 
     pub fn hear_stream(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.hear_stream)
+    }
+
+    /// Applies a keyboard shortcut. Tab switches are pure model changes;
+    /// audio shortcuts resolve against current state and return the IPC
+    /// request to send (`None` when the shortcut only changed the UI).
+    pub fn apply_shortcut(&mut self, shortcut: Shortcut) -> Option<l3o_daemon::ipc::Request> {
+        use l3o_daemon::ipc::Request;
+        match shortcut {
+            Shortcut::Tab(tab) => {
+                self.tab = tab;
+                None
+            }
+            Shortcut::ToggleHearStream => Some(Request::HearStream {
+                enabled: !self.hear_stream(),
+            }),
+            Shortcut::TogglePanic => {
+                if self.panicked() {
+                    Some(Request::PanicClear)
+                } else {
+                    Some(Request::Panic)
+                }
+            }
+        }
     }
 
     /// A mutation was rejected: the daemon state is authoritative, so the
@@ -311,6 +366,39 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(model.language(), "en");
+    }
+
+    #[test]
+    fn keyboard_shortcuts_map_and_apply() {
+        // Mapping: digits switch tabs, Ctrl+H hear-stream, Ctrl+P panic.
+        assert_eq!(shortcut_for("1", false), Some(Shortcut::Tab(Tab::Mixer)));
+        assert_eq!(shortcut_for("4", false), Some(Shortcut::Tab(Tab::Settings)));
+        assert_eq!(shortcut_for("h", true), Some(Shortcut::ToggleHearStream));
+        assert_eq!(shortcut_for("H", true), Some(Shortcut::ToggleHearStream));
+        assert_eq!(shortcut_for("p", true), Some(Shortcut::TogglePanic));
+        assert_eq!(shortcut_for("5", false), None);
+        assert_eq!(shortcut_for("p", false), None, "bare p types text");
+
+        let mut model = GuiModel::default();
+        // Tab switch is a pure UI change: no IPC request.
+        assert_eq!(model.apply_shortcut(Shortcut::Tab(Tab::Rack)), None);
+        assert_eq!(model.tab, Tab::Rack);
+
+        // Hear-stream toggle resolves against current state.
+        let request = model.apply_shortcut(Shortcut::ToggleHearStream).unwrap();
+        assert!(matches!(
+            request,
+            l3o_daemon::ipc::Request::HearStream { enabled: true }
+        ));
+
+        // Panic shortcut sends Panic when calm, PanicClear when panicked.
+        let request = model.apply_shortcut(Shortcut::TogglePanic).unwrap();
+        assert!(matches!(request, l3o_daemon::ipc::Request::Panic));
+        let mut status = status_with_gain(0, 0.0);
+        status.panicked = true;
+        model.apply(Event::Status(status));
+        let request = model.apply_shortcut(Shortcut::TogglePanic).unwrap();
+        assert!(matches!(request, l3o_daemon::ipc::Request::PanicClear));
     }
 
     #[test]

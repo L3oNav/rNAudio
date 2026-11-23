@@ -44,8 +44,9 @@ last-known-good), global panic (sticky, rejects mutating requests until
 cleared), and "hear the stream" engine tap. `l3o-gui` (egui) is a thin client
 over that socket: mixer strips with meters, master sections, effect rack,
 presets, and settings (language EN/ES, theme, block size, devices, hotkey
-bindings). Tray integration, global hotkey registration, and the E2E matrix
-are still pending.
+bindings), with keyboard shortcuts for the primary workflows. Accessibility
+scope, E2E coverage, and known limitations are documented in `docs/gui.md`.
+Tray integration and global hotkey registration are still pending.
 
 Not implemented yet: virtual sinks and per-app routing (PipeWire crate is
 present but its lifecycle tests are red — see the Phase 3 notes in

@@ -60,12 +60,49 @@ impl L3oApp {
             Theme::Light => ctx.set_theme(egui::Theme::Light),
         }
     }
+
+    /// Keyboard shortcuts (see [`crate::model::shortcut_for`]). Skipped
+    /// while a text field has focus so typing never triggers audio actions.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        use crate::model::{Shortcut, shortcut_for};
+        let mut fired: Vec<Shortcut> = Vec::new();
+        ctx.input_mut(|input| {
+            for key in [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::H,
+                egui::Key::P,
+            ] {
+                let modifiers = if matches!(key, egui::Key::H | egui::Key::P) {
+                    egui::Modifiers::CTRL
+                } else {
+                    egui::Modifiers::NONE
+                };
+                if input.consume_key(modifiers, key)
+                    && let Some(shortcut) = shortcut_for(key.name(), modifiers.ctrl)
+                {
+                    fired.push(shortcut);
+                }
+            }
+        });
+        for shortcut in fired {
+            if let Some(request) = self.model.apply_shortcut(shortcut) {
+                self.send(request);
+            }
+        }
+    }
 }
 
 impl eframe::App for L3oApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.apply_theme(ctx);
+        self.handle_shortcuts(ctx);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             top_bar(self, ui);

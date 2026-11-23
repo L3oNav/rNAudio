@@ -533,6 +533,26 @@ mod tests {
     }
 
     #[test]
+    fn client_disconnect_leaves_daemon_state_untouched() {
+        // Closing the GUI must never interrupt audio: a client going away
+        // mid-session changes nothing the daemon owns. (The engine cannot
+        // start on hardware-less CI; state identity is what matters here.)
+        let (path, _) = spawn_server();
+        let mut client = crate::client::Client::connect_at(&path).unwrap();
+        let before = client.request(Request::Status).unwrap();
+        assert!(before.ok);
+        drop(client); // the GUI window closed
+
+        let after = request(&path, &frame(Request::Status)).unwrap();
+        assert!(after.ok);
+        let (b, a) = (before.status.unwrap(), after.status.unwrap());
+        assert_eq!(b.engine, a.engine);
+        assert_eq!(b.panicked, a.panicked);
+        assert_eq!(b.buses, a.buses);
+        assert_eq!(b.master, a.master);
+    }
+
+    #[test]
     fn peer_check_accepts_same_user_connections() {
         let (path, _) = spawn_server();
         let stream = UnixStream::connect(path).unwrap();

@@ -2,9 +2,11 @@
 
 **A cross-platform Rust audio mixer / DSP suite: Easy Effects-style processing plus SteelSeries Sonar-style channel routing and Streamer Mode.**
 
-Status: M0 complete (workspace, dev shell, smoke tests)
+Status: M0–M2 complete; M4 (Streamer Mode + GUI) implemented and pending gate
+approval; M3 (PipeWire routing) partially implemented with its lifecycle
+tests red; M5 (release) not started.
 Target platforms: Linux (primary), macOS, Windows
-Last updated: 2026-10-30
+Last updated: 2026-11-22
 
 ---
 
@@ -49,11 +51,11 @@ Mic  ─► Bus Mic   ─► [Denoise·Gate·EQ·Comp·DeEss·Lim] ┘
 
 Sonar's model is "each app selects a virtual device". That requires drivers on Windows and macOS. The modern alternative is **per-process capture and remixing**, which `flexaudio` already provides. Use a hybrid model per platform:
 
-| Platform | Bus capture | Avoid duplicate audio | Stream output to OBS |
-|---|---|---|---|
-| **Linux** (priority) | PipeWire null sink per bus (`module-null-sink`), captured with `SystemLoopback` + `device_id` | Move the app's stream into the null sink (no physical output) | "L3O Stream" sink; OBS captures its *monitor* |
-| **macOS 14.2+** | Per-app process taps (`flexaudio` per-process) | `CATapMuteBehavior::mutedWhenTapped` (mutes the original) | OBS captures the L3O process (ScreenCaptureKit) or a dedicated HAL plugin |
-| **Windows 10 2004+** | Per-app WASAPI process loopback | **Spike:** session mute (`ISimpleAudioVolume`) vs. per-app endpoint (`IAudioPolicyConfigFactory`, undocumented) vs. virtual cable | OBS "Application Audio Capture" of the L3O process, or a virtual cable |
+| Platform             | Bus capture                                                                                   | Avoid duplicate audio                                                                                                             | Stream output to OBS                                                      |
+| -------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| **Linux** (priority) | PipeWire null sink per bus (`module-null-sink`), captured with `SystemLoopback` + `device_id` | Move the app's stream into the null sink (no physical output)                                                                     | "L3O Stream" sink; OBS captures its _monitor_                             |
+| **macOS 14.2+**      | Per-app process taps (`flexaudio` per-process)                                                | `CATapMuteBehavior::mutedWhenTapped` (mutes the original)                                                                         | OBS captures the L3O process (ScreenCaptureKit) or a dedicated HAL plugin |
+| **Windows 10 2004+** | Per-app WASAPI process loopback                                                               | **Spike:** session mute (`ISimpleAudioVolume`) vs. per-app endpoint (`IAudioPolicyConfigFactory`, undocumented) vs. virtual cable | OBS "Application Audio Capture" of the L3O process, or a virtual cable    |
 
 This keeps **Linux and macOS driverless**. Windows is the only place where a signed driver vs. relying on VB-CABLE/VoiceMeeter must eventually be decided. That is a phase-3 decision and does not block the MVP.
 
@@ -63,23 +65,23 @@ This keeps **Linux and macOS driverless**. Windows is the only place where a sig
 
 ## 4. Proposed Rust stack
 
-| Layer | Choice | Notes |
-|---|---|---|
-| Capture | **`flexaudio` 0.8** (pinned) | Mic, loopback, per-process, process list, VAD and RNNoise denoise included |
-| Linux output | **`pipewire`** 0.10 | Target streams by node (null sinks) and create nodes; cpal/ALSA cannot do this |
-| Windows/macOS output | **`cpal` 0.16** | Aligned with flexaudio; avoids the `alsa-sys` conflict |
-| Real-time plumbing | `rtrb`, `ringbuf`, `triple_buffer`, `atomic_float` | No locks, no allocations in the audio callback |
-| Resampling / drift | `rubato` | Already in flexaudio's dependency tree |
-| FFT / spectrum | `rustfft` | Analyzer and convolver |
-| Loudness | `ebur128` | LUFS metering; gain applied by our own code |
-| Convolver | `fft-convolver` or a custom overlap-save | IRs for reverb / cabinet simulation |
-| Pitch | `signalsmith-stretch` | Phase 2 |
-| Config | `serde` + `toml` | Presets and profiles |
-| IPC | `tokio` + `serde_json` over a Unix socket / named pipe | Daemon ↔ UI |
-| UI | **`eframe`/`egui`** + `egui_plot` | Pure Rust, easy meters and curves; Tauri is the alternative if a web UI is preferred |
-| Tray / hotkeys | `tray-icon`, `global-hotkey` | |
-| Logging | `tracing` | |
-| Packaging | `cargo-wix`/NSIS, `cargo-bundle` + notarization, Nix flake | |
+| Layer                | Choice                                                     | Notes                                                                                |
+| -------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Capture              | **`flexaudio` 0.8** (pinned)                               | Mic, loopback, per-process, process list, VAD and RNNoise denoise included           |
+| Linux output         | **`pipewire`** 0.10                                        | Target streams by node (null sinks) and create nodes; cpal/ALSA cannot do this       |
+| Windows/macOS output | **`cpal` 0.16**                                            | Aligned with flexaudio; avoids the `alsa-sys` conflict                               |
+| Real-time plumbing   | `rtrb`, `ringbuf`, `triple_buffer`, `atomic_float`         | No locks, no allocations in the audio callback                                       |
+| Resampling / drift   | `rubato`                                                   | Already in flexaudio's dependency tree                                               |
+| FFT / spectrum       | `rustfft`                                                  | Analyzer and convolver                                                               |
+| Loudness             | `ebur128`                                                  | LUFS metering; gain applied by our own code                                          |
+| Convolver            | `fft-convolver` or a custom overlap-save                   | IRs for reverb / cabinet simulation                                                  |
+| Pitch                | `signalsmith-stretch`                                      | Phase 2                                                                              |
+| Config               | `serde` + `toml`                                           | Presets and profiles                                                                 |
+| IPC                  | `tokio` + `serde_json` over a Unix socket / named pipe     | Daemon ↔ UI                                                                          |
+| UI                   | **`eframe`/`egui`** + `egui_plot`                          | Pure Rust, easy meters and curves; Tauri is the alternative if a web UI is preferred |
+| Tray / hotkeys       | `tray-icon`, `global-hotkey`                               |                                                                                      |
+| Logging              | `tracing`                                                  |                                                                                      |
+| Packaging            | `cargo-wix`/NSIS, `cargo-bundle` + notarization, Nix flake |                                                                                      |
 
 **Alternative to evaluate in phase 2:** host **LV2/CLAP** plugins with `livi` to reuse LSP/Calf on Linux and reach real Easy Effects parity without reimplementing 20 effects. Risks: GPL licensing of some plugins and packaging complexity. Recommendation: native DSP for the core, plugin host afterwards.
 
@@ -114,12 +116,12 @@ nix/                       # flake, package, NixOS module
 
 ## 6. DSP: realistic scope
 
-| Phase | Effects |
-|---|---|
-| **MVP** | Gain/pan, 10–31 band parametric EQ, HP/LP, compressor, gate, lookahead limiter, stereo width/balance, meters + spectrum |
-| **Mic (MVP)** | flexaudio denoise, gate, EQ, compressor, de-esser, limiter |
-| **v1.1** | Reverb, delay, bass enhancer, exciter, IR convolver, multiband compressor, loudness/maximizer, autotune |
-| **v2** | LV2/CLAP host, AutoEQ / EqualizerAPO curve import, optional VST3 |
+| Phase         | Effects                                                                                                                 |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| **MVP**       | Gain/pan, 10–31 band parametric EQ, HP/LP, compressor, gate, lookahead limiter, stereo width/balance, meters + spectrum |
+| **Mic (MVP)** | flexaudio denoise, gate, EQ, compressor, de-esser, limiter                                                              |
+| **v1.1**      | Reverb, delay, bass enhancer, exciter, IR convolver, multiband compressor, loudness/maximizer, autotune                 |
+| **v2**        | LV2/CLAP host, AutoEQ / EqualizerAPO curve import, optional VST3                                                        |
 
 Every effect implements: `prepare(sr, block)`, `process(&mut [f32; N])`, `reset()`, smoothed params, `latency()`. All covered by offline tests (impulse, sine, noise, null tests) and `criterion` benchmarks.
 
@@ -139,16 +141,16 @@ Every effect implements: `prepare(sr, block)`, `process(&mut [f32; N])`, `reset(
 
 ## 8. Phases and estimates (1 developer, full time)
 
-| Phase | Content | Estimate |
-|---|---|---|
-| **M0 Foundations** | Fix `cpal` 0.16, workspace, CI (clippy/fmt/deny), Nix devShell, test tone through output, latency measurement | 3–5 days |
-| **M1 Engine** | Buses, rings, clocks/drift, parameters, telemetry, hotplug | 2–3 weeks |
-| **M2 DSP v1** | EQ, comp, gate, limiter, stereo, meters, mic chain; tests | 2 weeks |
-| **M3 Linux routing** | Null sinks per bus, move apps, rules, watcher, monitor capture, "L3O Stream" sink | 2 weeks |
-| **M4 Streamer Mode** | Two mixes, sends, mutes, "hear stream", mic stream-only, presets, shortcuts, tray | 1–2 weeks |
-| **M5 Linux release** | Daemon/IPC, onboarding, config, i18n, Nix package + NixOS module, AppImage/Flatpak, 8 h soak test | 2 weeks |
-| **M6 macOS** | Process taps with mute, aggregate device, TCC permissions, CoreAudio output, BlackHole vs. own HAL plugin decision, notarization | 3–4 weeks |
-| **M7 Windows** | Per-process suppression spike, per-app endpoint, virtual cable detection, OBS app capture; ACX/PortCls driver + EV signing decision | 4–8 weeks (+ driver separately) |
+| Phase                | Content                                                                                                                             | Estimate                        |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| **M0 Foundations**   | Fix `cpal` 0.16, workspace, CI (clippy/fmt/deny), Nix devShell, test tone through output, latency measurement                       | 3–5 days                        |
+| **M1 Engine**        | Buses, rings, clocks/drift, parameters, telemetry, hotplug                                                                          | 2–3 weeks                       |
+| **M2 DSP v1**        | EQ, comp, gate, limiter, stereo, meters, mic chain; tests                                                                           | 2 weeks                         |
+| **M3 Linux routing** | Null sinks per bus, move apps, rules, watcher, monitor capture, "L3O Stream" sink                                                   | 2 weeks                         |
+| **M4 Streamer Mode** | Two mixes, sends, mutes, "hear stream", mic stream-only, presets, shortcuts, tray                                                   | 1–2 weeks                       |
+| **M5 Linux release** | Daemon/IPC, onboarding, config, i18n, Nix package + NixOS module, AppImage/Flatpak, 8 h soak test                                   | 2 weeks                         |
+| **M6 macOS**         | Process taps with mute, aggregate device, TCC permissions, CoreAudio output, BlackHole vs. own HAL plugin decision, notarization    | 3–4 weeks                       |
+| **M7 Windows**       | Per-process suppression spike, per-app endpoint, virtual cable detection, OBS app capture; ACX/PortCls driver + EV signing decision | 4–8 weeks (+ driver separately) |
 
 **Linux MVP: ~6–8 weeks.** macOS and Windows afterwards, once the platform abstraction exists.
 
@@ -156,16 +158,16 @@ Every effect implements: `prepare(sr, block)`, `process(&mut [f32; N])`, `reset(
 
 ## 9. Risks and mitigations
 
-| Risk | Impact | Mitigation |
-|---|---|---|
-| Windows virtual driver (EV signing, Microsoft portal, cost) | High | v1 without a driver: process loopback + OBS app capture; detect VB-CABLE/VoiceMeeter; spike before committing |
-| Suppressing the original audio on Windows | High | Test session mute with process loopback; if it fails, per-app endpoint (undocumented API) or a virtual cable |
-| `flexaudio` is very young (0.8.x, ~3.5k downloads) | Medium | Wrap it behind our own trait, pin the version, fork (MIT) if necessary |
-| `alsa-sys` conflict | Blocking | Pin `cpal 0.16` now |
-| Apps with process trees (Chrome, Teams) or protected audio | Medium | Rules by executable + tree; document limits; fall back to the System bus |
-| Latency / A/V sync with OBS | Medium | Configurable buffer, measure real latency, avoid long-lookahead DSP on the monitor path |
-| macOS: HAL plugin + notarization | Medium | v1 with taps + OBS app capture; own plugin or BlackHole (GPL) later |
-| Reimplementing Easy Effects is huge | Medium | Prioritize 8 effects; LV2 host in v2 |
+| Risk                                                        | Impact   | Mitigation                                                                                                    |
+| ----------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
+| Windows virtual driver (EV signing, Microsoft portal, cost) | High     | v1 without a driver: process loopback + OBS app capture; detect VB-CABLE/VoiceMeeter; spike before committing |
+| Suppressing the original audio on Windows                   | High     | Test session mute with process loopback; if it fails, per-app endpoint (undocumented API) or a virtual cable  |
+| `flexaudio` is very young (0.8.x, ~3.5k downloads)          | Medium   | Wrap it behind our own trait, pin the version, fork (MIT) if necessary                                        |
+| `alsa-sys` conflict                                         | Blocking | Pin `cpal 0.16` now                                                                                           |
+| Apps with process trees (Chrome, Teams) or protected audio  | Medium   | Rules by executable + tree; document limits; fall back to the System bus                                      |
+| Latency / A/V sync with OBS                                 | Medium   | Configurable buffer, measure real latency, avoid long-lookahead DSP on the monitor path                       |
+| macOS: HAL plugin + notarization                            | Medium   | v1 with taps + OBS app capture; own plugin or BlackHole (GPL) later                                           |
+| Reimplementing Easy Effects is huge                         | Medium   | Prioritize 8 effects; LV2 host in v2                                                                          |
 
 ---
 
