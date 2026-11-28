@@ -5,6 +5,21 @@ the decisions required before Phase 3 implementation (plan gate 3): rule
 precedence, clean-shutdown/crash restoration, ownership, and session-manager
 coexistence.
 
+## Status
+
+- **Done**: `l3od` creates the seven owned sinks at startup (`L3O Game`,
+  `L3O Chat`, `L3O Media`, `L3O Aux`, `L3O Mic`, `L3O System`, `L3O Stream`),
+  so applications can select them as their output device. Buses 0–3 capture
+  their sink's monitor through flexaudio, so audio routed into `L3O Game`,
+  `L3O Chat`, `L3O Media` or `L3O Aux` arrives on that engine bus. Sinks are
+  not lingered: stopping `l3od` removes them.
+- **Pending**: the `L3O Stream` sink has no playback stream yet (OBS captures
+  silence), application rules / manual moves (§ _Routing precedence_) are
+  designed but not wired, and the `L3O Mic` / `L3O System` sinks are created
+  for parity but do not feed buses 4–5 — those keep the physical microphone
+  and the default output's loopback, which is what prevents `L3O System` from
+  swallowing every unrouted app.
+
 ## Topology
 
 `l3od` owns seven PipeWire null sinks: one per bus (`L3O Game`, `L3O Chat`,
@@ -119,5 +134,6 @@ into the release matrix.
   underruns/overruns counted instead of blocking. Direct buses still feed the
   Stream send and are silenced by panic through the monitor master.
 - **A bus output is still not a device apps can target.** The `L3O Game` sink
-  — the thing a game selects as its output — is the Phase 3 piece above and
-  remains unimplemented while its tests are red.
+  — the thing a game selects as its output — is created by `l3od` (see the
+  status section above) but `L3O Stream` playback and the routing rules that
+  move applications into those sinks are still pending.

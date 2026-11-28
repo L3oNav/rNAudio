@@ -89,11 +89,14 @@ impl Drop for DeviceRun {
 ///   the Monitor device and the render clock.
 /// - `bus_outputs`: buses routed to their own physical devices. Each distinct
 ///   device gets its own cpal stream, fed from the Monitor callback.
+/// - `sink_captures`: buses fed from the monitor of an L3O PipeWire sink
+///   (`L3O Game`, …). Empty when the daemon could not create the sinks.
 pub fn start(
     mic_device: Option<String>,
     system_device: Option<String>,
     output_device: Option<String>,
     bus_outputs: Vec<crate::fanout::BusOutput>,
+    sink_captures: Vec<(BusId, String)>,
     engine: Engine,
     block_frames: usize,
 ) -> Result<DeviceRun, IoError> {
@@ -169,6 +172,17 @@ pub fn start(
     }
     if let Ok(stream) = open(system_device, flexaudio::SourceKind::SystemLoopback) {
         pollers.push(attach_polled_source(&mut graph, stream, BusId(5), &stop)?);
+    }
+    // Buses whose audio arrives through an L3O sink: capture that sink's
+    // monitor. One source per bus, so the daemon only lists buses that have
+    // no other capture (Game/Chat/Media/Aux).
+    for (bus, sink) in sink_captures {
+        match open(Some(sink.clone()), flexaudio::SourceKind::SystemLoopback) {
+            Ok(stream) => pollers.push(attach_polled_source(&mut graph, stream, bus, &stop)?),
+            Err(err) => {
+                tracing::warn!(%err, bus = bus.0, sink = %sink, "cannot capture the bus sink");
+            }
+        }
     }
 
     let output = build_output_stream(&device, &stream_config, sample_format, graph)?;

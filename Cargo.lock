@@ -2090,6 +2090,7 @@ dependencies = [
  "l3o-engine",
  "l3o-io",
  "l3o-platform",
+ "l3o-pw",
  "libc",
  "serde",
  "serde_json",

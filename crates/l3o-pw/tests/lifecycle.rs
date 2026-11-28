@@ -47,9 +47,11 @@ fn cleanup_removes_only_owned_nodes() {
     let inst = instance("b");
     session.ensure_sinks(&inst).expect("ensure");
 
-    // A foreign sink with a colliding name and no l3o tags.
-    let runtime_dir = _pw.runtime_dir.clone();
-    create_foreign_sink(&runtime_dir);
+    // A foreign sink with a colliding name and no l3o tags, created by this
+    // same client (the creation proxy keeps it alive).
+    session
+        .create_foreign_sink("L3O Game")
+        .expect("foreign sink");
 
     let before = session.list_nodes().expect("list");
     let removed = session.cleanup(&inst).expect("cleanup");
@@ -136,22 +138,4 @@ fn absence_check() -> i32 {
             1
         }
     }
-}
-
-/// Creates a foreign `L3O Game` node (no l3o tags) via pw-cli when present.
-fn create_foreign_sink(runtime_dir: &std::path::Path) {
-    let Ok(which) = std::process::Command::new("which").arg("pw-cli").output() else {
-        return;
-    };
-    let path = String::from_utf8_lossy(&which.stdout).trim().to_string();
-    if path.is_empty() {
-        return;
-    }
-    let make_node = "s = pw.create('spa-node-factory', { 'factory.name': 'support/null-audio-sink', \
-         'node.name': 'L3O Game', 'media.class': 'Audio/Sink' }})";
-    let _ = std::process::Command::new(path)
-        .args(["-m", make_node])
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(300));
 }

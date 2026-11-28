@@ -32,6 +32,17 @@ pub struct Daemon {
     /// Last master the client asked for (or a loaded preset carried). Panic
     /// mutes on top of it; `PanicClear` re-sends it verbatim.
     last_master: Master,
+    /// Identity tag of this daemon instance, stamped on the PipeWire sinks it
+    /// creates so a later instance can tell its own leftovers apart.
+    instance: String,
+    /// Buses whose audio arrives through an L3O sink (`L3O Game`, …), as
+    /// `(bus id, sink name)`. Empty when PipeWire is not available.
+    bus_sinks: Vec<(BusId, String)>,
+    /// Owns the per-bus PipeWire sinks and the client connection behind them.
+    /// Dropping it disconnects this client, which removes the sinks (they are
+    /// not lingered), so stopping `l3od` cleans up after itself.
+    #[cfg(target_os = "linux")]
+    pipewire: Option<l3o_pw::PwSession>,
 }
 
 impl Daemon {
@@ -65,6 +76,14 @@ impl Daemon {
         let store = PresetStore::new(&dirs);
         let current_preset = Preset::default();
         let last_master = current_preset.master;
+        let instance = format!(
+            "l3od-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default()
+        );
         Self {
             run: None,
             sender: None,
@@ -77,6 +96,54 @@ impl Daemon {
             panicked: false,
             hear_stream: false,
             last_master,
+            instance,
+            bus_sinks: Vec::new(),
+            #[cfg(target_os = "linux")]
+            pipewire: None,
+        }
+    }
+
+    /// Creates the per-bus PipeWire sinks (`L3O Game`, `L3O Chat`, …) so
+    /// applications can pick them as their output device.
+    ///
+    /// Deliberately tolerant: without a PipeWire daemon the mixer still runs
+    /// (system audio arrives through flexaudio's loopback), it just has no
+    /// per-bus devices to route apps into.
+    #[cfg(target_os = "linux")]
+    pub fn start_pipewire(&mut self) {
+        let session = match l3o_pw::PwSession::connect() {
+            Ok(session) => session,
+            Err(l3o_pw::PwError::Unavailable) => {
+                tracing::info!("pipewire is not running; per-bus sinks are unavailable");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot reach pipewire; per-bus sinks are unavailable");
+                return;
+            }
+        };
+
+        match session.ensure_sinks(&self.instance) {
+            Ok(sinks) => {
+                let names: Vec<&str> = sinks.iter().map(|sink| sink.name.as_str()).collect();
+                tracing::info!(count = sinks.len(), sinks = ?names, "bus sinks ready");
+                // Only the buses without another capture source become sink
+                // captures: Mic (4) comes from the microphone and System (5)
+                // from the default output's loopback.
+                self.bus_sinks = sinks
+                    .iter()
+                    .filter_map(|sink| match sink.target {
+                        l3o_pw::BusTarget::Bus(bus) if bus < 4 => {
+                            Some((BusId(u32::from(bus)), sink.name.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.pipewire = Some(session);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot create the per-bus pipewire sinks");
+            }
         }
     }
 
@@ -359,6 +426,7 @@ impl Daemon {
             None,
             self.config.output_device.clone(),
             bus_outputs,
+            self.bus_sinks.clone(),
             engine,
             self.block_frames,
         ) {

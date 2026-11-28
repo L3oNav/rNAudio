@@ -10,7 +10,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use pipewire as pw;
-use pw::proxy::ProxyT;
 use pw::types::ObjectType;
 
 use crate::nodes::{BusTarget, NodeInfo, SinkInfo, SinkState};
@@ -19,12 +18,6 @@ use crate::{ALL_TARGETS, PwError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
-// Keeps created-node proxies alive for the session (dropping a proxy
-// without linger would destroy the node on the server).
-thread_local! {
-    static NODE_PROXIES: RefCell<HashMap<u32, pw::node::Node>> = RefCell::new(HashMap::new());
-}
 
 enum Command {
     EnsureSinks {
@@ -40,6 +33,11 @@ enum Command {
     },
     ListPorts {
         reply: std_mpsc::Sender<Result<Vec<PortInfo>, PwError>>,
+    },
+    /// Test-only: an untagged sink with a colliding name.
+    ForeignSink {
+        name: String,
+        reply: std_mpsc::Sender<Result<(), PwError>>,
     },
     Shutdown,
 }
@@ -147,6 +145,17 @@ impl PwSession {
     pub fn list_ports(&self) -> Result<Vec<PortInfo>, PwError> {
         self.request(|reply| Command::ListPorts { reply })
     }
+
+    /// Test-only: creates a sink with a name that looks like ours but carries
+    /// no `l3o.*` tags, so suite cleanup can prove it never touches foreign
+    /// nodes. Public only because integration tests live outside the crate.
+    #[doc(hidden)]
+    pub fn create_foreign_sink(&self, name: &str) -> Result<(), PwError> {
+        self.request(|reply| Command::ForeignSink {
+            name: name.to_string(),
+            reply,
+        })
+    }
 }
 
 impl Drop for PwSession {
@@ -198,6 +207,15 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
             return;
         }
     };
+    // The server announces the existing graph exactly once, when the client
+    // binds the registry. A listener registered later gets no replay, so the
+    // cache listener must exist before the first dispatch and everything
+    // announced so far must be drained into it now.
+    let cache = RegistryCache::install(&registry);
+    if let Err(e) = roundtrip(&mainloop, &core) {
+        let _ = ready.send(Err(e));
+        return;
+    }
     let _ = ready.send(Ok(()));
 
     // Bridge std commands into the main loop via a PipeWire channel: the
@@ -217,6 +235,8 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
     });
 
     let staged: Rc<RefCell<Vec<Command>>> = Rc::new(RefCell::new(Vec::new()));
+    // Test-only foreign nodes: the creation proxy must stay alive.
+    let foreign_keepalive: Rc<RefCell<Vec<pw::node::Node>>> = Rc::new(RefCell::new(Vec::new()));
     let _attached = pw_rx.attach(mainloop.loop_(), {
         let staged = staged.clone();
         let mainloop = mainloop.clone();
@@ -236,17 +256,25 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
             match cmd {
                 Command::Shutdown => return,
                 Command::EnsureSinks { instance, reply } => {
-                    let result = ensure_sinks(&mainloop, &core, &registry, &instance);
+                    let result = ensure_sinks(&mainloop, &core, &cache, &instance);
                     let _ = reply.send(result);
                 }
                 Command::ListNodes { reply } => {
-                    let _ = reply.send(list_nodes(&mainloop, &core, &registry));
+                    let _ = reply.send(list_nodes(&mainloop, &core, &cache));
                 }
                 Command::Cleanup { instance, reply } => {
-                    let _ = reply.send(cleanup(&mainloop, &core, &registry, &instance));
+                    let _ = reply.send(cleanup(&mainloop, &core, &cache, &instance));
                 }
                 Command::ListPorts { reply } => {
-                    let _ = reply.send(list_ports(&mainloop, &core, &registry));
+                    let _ = reply.send(list_ports(&mainloop, &core, &cache));
+                }
+                Command::ForeignSink { name, reply } => {
+                    let result = create_foreign(&core, &name).map(|node| {
+                        // Keep the creating proxy alive for the session.
+                        foreign_keepalive.borrow_mut().push(node);
+                        let _ = roundtrip(&mainloop, &core);
+                    });
+                    let _ = reply.send(result);
                 }
             }
         }
@@ -294,55 +322,175 @@ fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> R
 
 struct FoundNode {
     info: NodeInfo,
-    /// Bound proxy for owned nodes; used to destroy them.
-    proxy: Option<pw::node::Node>,
+    /// Bound proxy: carries the info listener and destroys the node.
+    bound: Option<pw::node::Node>,
+    /// Creation proxy of a node we made: keeps the server object alive.
+    creator: Option<pw::node::Node>,
+    /// Registry globals only carry a summary; the full properties (and our
+    /// `l3o.*` tags) arrive in the node's `info` event.
+    _listener: Option<pw::node::NodeListener>,
 }
 
-fn find_nodes(
-    mainloop: &pw::main_loop::MainLoopRc,
+/// Merges the full node properties into the cached summary.
+fn merge_node_props(info: &mut NodeInfo, props: &pw::spa::utils::dict::DictRef) {
+    if let Some(name) = props.get("node.name") {
+        info.name = name.to_string();
+    }
+    if let Some(class) = props.get("media.class") {
+        info.media_class = Some(class.to_string());
+    }
+    info.instance = props.get(tags::INSTANCE).map(str::to_string);
+    info.bus = props.get(tags::BUS).and_then(tags::from_bus_tag);
+}
+
+/// Persistent registry cache.
+///
+/// PipeWire announces the existing graph **once**, when the client binds the
+/// registry; a listener added afterwards gets no replay. A per-command
+/// listener (the original implementation) therefore saw an empty graph, which
+/// surfaced as `NodeLost` right after creating a sink. One listener lives for
+/// the whole session and keeps this map current instead.
+struct RegistryCache {
+    nodes: Rc<RefCell<HashMap<u32, FoundNode>>>,
+    ports: Rc<RefCell<HashMap<u32, PortInfo>>>,
+    /// Dropping the listener would stop the callbacks, so it lives here.
+    _listener: pw::registry::Listener,
+}
+
+impl RegistryCache {
+    /// Installs the listener. Call once, before the first dispatch.
+    fn install(registry: &pw::registry::RegistryRc) -> Self {
+        let nodes: Rc<RefCell<HashMap<u32, FoundNode>>> = Rc::new(RefCell::new(HashMap::new()));
+        let ports: Rc<RefCell<HashMap<u32, PortInfo>>> = Rc::new(RefCell::new(HashMap::new()));
+        let registry_clone = registry.clone();
+        let node_cache = nodes.clone();
+        let port_cache = ports.clone();
+
+        let listener = registry
+            .add_listener_local()
+            .global(move |global| match global.type_ {
+                ObjectType::Node => {
+                    let Some(props) = global.props else { return };
+                    let info = NodeInfo {
+                        id: global.id,
+                        name: props.get("node.name").unwrap_or("").to_string(),
+                        media_class: props.get("media.class").map(str::to_string),
+                        instance: props.get(tags::INSTANCE).map(str::to_string),
+                        bus: props.get(tags::BUS).and_then(tags::from_bus_tag),
+                    };
+                    // Our own sinks are the only ones we need the full
+                    // properties for; binding every node in the graph would
+                    // be wasted work.
+                    let ours = info.name.starts_with("L3O")
+                        && info
+                            .media_class
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with("Audio/"));
+                    let bound = if ours {
+                        registry_clone.bind::<pw::node::Node, _>(global).ok()
+                    } else {
+                        None
+                    };
+                    let listener = bound.as_ref().map(|node| {
+                        let cache = node_cache.clone();
+                        let id = global.id;
+                        node.add_listener_local()
+                            .info(move |info| {
+                                let Some(props) = info.props() else { return };
+                                if let Some(found) = cache.borrow_mut().get_mut(&id) {
+                                    merge_node_props(&mut found.info, props);
+                                }
+                            })
+                            .register()
+                    });
+                    node_cache.borrow_mut().insert(
+                        global.id,
+                        FoundNode {
+                            info,
+                            bound,
+                            creator: None,
+                            _listener: listener,
+                        },
+                    );
+                }
+                ObjectType::Port => {
+                    let Some(props) = global.props else { return };
+                    let Some(node_id) = props.get("node.id").and_then(|v| v.parse::<u32>().ok())
+                    else {
+                        return;
+                    };
+                    let direction = match props.get("port.direction") {
+                        Some("out") => PortDirection::Out,
+                        _ => PortDirection::In,
+                    };
+                    let mut raw = String::new();
+                    for (k, v) in props.iter() {
+                        raw.push_str(&format!("{k}={v} "));
+                    }
+                    port_cache.borrow_mut().insert(
+                        global.id,
+                        PortInfo {
+                            id: global.id,
+                            node_id,
+                            direction,
+                            name: props.get("port.name").unwrap_or("").to_string(),
+                            monitor: props.get("port.monitor") == Some("true"),
+                            raw,
+                        },
+                    );
+                }
+                _ => {}
+            })
+            .global_remove({
+                let nodes = nodes.clone();
+                let ports = ports.clone();
+                move |id| {
+                    nodes.borrow_mut().remove(&id);
+                    ports.borrow_mut().remove(&id);
+                }
+            })
+            .register();
+
+        Self {
+            nodes,
+            ports,
+            _listener: listener,
+        }
+    }
+
+    fn infos(&self) -> Vec<NodeInfo> {
+        self.nodes
+            .borrow()
+            .values()
+            .map(|found| found.info.clone())
+            .collect()
+    }
+
+    fn port_infos(&self) -> Vec<PortInfo> {
+        self.ports.borrow().values().cloned().collect()
+    }
+
+    /// Attaches the creation proxy of a node we just created, so the server
+    /// object stays alive while this client is connected.
+    fn attach_proxy(&self, id: u32, proxy: pw::node::Node) {
+        if let Some(found) = self.nodes.borrow_mut().get_mut(&id) {
+            found.creator = Some(proxy);
+        }
+    }
+
+    /// Removes and returns a proxy of an owned node, for destruction.
+    fn take_owned(&self, id: u32) -> Option<pw::node::Node> {
+        let mut nodes = self.nodes.borrow_mut();
+        let found = nodes.remove(&id)?;
+        found.bound.or(found.creator)
+    }
+}
+
+fn create_sink(
     core: &pw::core::CoreRc,
-    registry: &pw::registry::RegistryRc,
-) -> Result<Vec<FoundNode>, PwError> {
-    let found: Rc<RefCell<Vec<FoundNode>>> = Rc::new(RefCell::new(Vec::new()));
-    let found_clone = found.clone();
-    let registry_clone = registry.clone();
-    let listener = registry
-        .add_listener_local()
-        .global(move |global| {
-            if global.type_ != ObjectType::Node {
-                return;
-            }
-            let Some(props) = global.props else { return };
-            let name = props.get("node.name").unwrap_or("").to_string();
-            let media_class = props.get("media.class").map(str::to_string);
-            let instance = props.get(tags::INSTANCE).map(str::to_string);
-            let bus = props.get(tags::BUS).and_then(tags::from_bus_tag);
-            let info = NodeInfo {
-                id: global.id,
-                name,
-                media_class,
-                bus,
-                instance: instance.clone(),
-            };
-            // Bind owned nodes so we can destroy them; foreign nodes stay
-            // untouched and unbound.
-            let proxy = if info.is_owned() {
-                registry_clone.bind::<pw::node::Node, _>(global).ok()
-            } else {
-                None
-            };
-            found_clone.borrow_mut().push(FoundNode { info, proxy });
-        })
-        .register();
-    roundtrip(mainloop, core)?;
-    drop(listener);
-    let found = Rc::try_unwrap(found)
-        .map(|c| c.into_inner())
-        .unwrap_or_default();
-    Ok(found)
-}
-
-fn create_sink(core: &pw::core::CoreRc, target: BusTarget, instance: &str) -> Result<u32, PwError> {
+    target: BusTarget,
+    instance: &str,
+) -> Result<pw::node::Node, PwError> {
     let props = pw::properties::properties! {
         "factory.name" => "support.null-audio-sink",
         *pw::keys::NODE_NAME => target.name(),
@@ -351,53 +499,62 @@ fn create_sink(core: &pw::core::CoreRc, target: BusTarget, instance: &str) -> Re
         tags::INSTANCE => instance,
         tags::BUS => target.bus_tag(),
     };
-    let node: pw::node::Node = core.create_object("spa-node-factory", &props).map_err(op)?;
-    let id = node.upcast_ref().id();
-    NODE_PROXIES.with(|map| map.borrow_mut().insert(id, node));
-    Ok(id)
+    // `spa-node-factory` creates the null-audio-sink node directly; the
+    // ownership tags travel in the node's `info` properties (see the
+    // registry cache), not in the registry global summary.
+    //
+    // The returned proxy id is client-side; the server global id is different
+    // (see `ensure_sinks`, which matches the node by name).
+    core.create_object("spa-node-factory", &props).map_err(op)
 }
 
-fn destroy_owned(core: &pw::core::CoreRc, info: FoundNode) -> Result<(), PwError> {
-    let Some(proxy) = info.proxy else {
-        return Err(PwError::Operation(format!(
-            "node {} is not bound",
-            info.info.id
-        )));
+fn create_foreign(core: &pw::core::CoreRc, name: &str) -> Result<pw::node::Node, PwError> {
+    let props = pw::properties::properties! {
+        "factory.name" => "support.null-audio-sink",
+        *pw::keys::NODE_NAME => name,
+        *pw::keys::NODE_DESCRIPTION => name,
+        *pw::keys::MEDIA_CLASS => "Audio/Sink",
     };
-    NODE_PROXIES.with(|map| map.borrow_mut().remove(&info.info.id));
-    core_destroy_node(core, proxy);
+    core.create_object("spa-node-factory", &props).map_err(op)
+}
+
+fn destroy_owned(core: &pw::core::CoreRc, cache: &RegistryCache, id: u32) -> Result<(), PwError> {
+    let proxy = cache
+        .take_owned(id)
+        .ok_or_else(|| PwError::Operation(format!("node {id} is not bound")))?;
+    core.destroy_object(proxy).map_err(op)?;
     Ok(())
 }
 
 fn list_nodes(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-    registry: &pw::registry::RegistryRc,
+    cache: &RegistryCache,
 ) -> Result<Vec<NodeInfo>, PwError> {
-    Ok(find_nodes(mainloop, core, registry)?
-        .into_iter()
-        .map(|f| f.info)
-        .collect())
+    roundtrip(mainloop, core)?;
+    Ok(cache.infos())
 }
 
 fn ensure_sinks(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-    registry: &pw::registry::RegistryRc,
+    cache: &RegistryCache,
     instance: &str,
 ) -> Result<Vec<SinkInfo>, PwError> {
     let mut results = Vec::new();
 
     for target in ALL_TARGETS {
-        let existing = find_nodes(mainloop, core, registry)?;
+        // Flush whatever the server already announced into the cache.
+        roundtrip(mainloop, core)?;
+        let existing = cache.infos();
         let owned = existing
             .iter()
-            .find(|n| n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance));
+            .find(|n| n.bus == Some(target) && n.instance.as_deref() == Some(instance));
         if let Some(node) = owned {
             results.push(SinkInfo {
                 target,
-                node_id: node.info.id,
-                name: node.info.name.clone(),
+                node_id: node.id,
+                name: node.name.clone(),
                 state: SinkState::Reused,
             });
             continue;
@@ -405,29 +562,49 @@ fn ensure_sinks(
 
         // Stale L3O-owned node from a previous instance: replace it. This is
         // the approved cleanup policy for our own leftovers.
-        let stale: Vec<FoundNode> = existing
-            .into_iter()
-            .filter(|n| n.info.bus == Some(target) && n.info.is_owned())
+        let stale: Vec<u32> = existing
+            .iter()
+            .filter(|n| n.bus == Some(target) && n.is_owned())
+            .map(|n| n.id)
             .collect();
         let had_stale = !stale.is_empty();
-        for node in stale {
-            destroy_owned(core, node)?;
+        for id in stale {
+            destroy_owned(core, cache, id)?;
         }
         if had_stale {
             roundtrip(mainloop, core)?;
         }
 
-        create_sink(core, target, instance)?;
+        let proxy = create_sink(core, target, instance)?;
+        // First roundtrip: the global is announced and its bind is issued.
         roundtrip(mainloop, core)?;
-        let created = find_nodes(mainloop, core, registry)?;
-        let node = created
-            .iter()
-            .find(|n| n.info.bus == Some(target) && n.info.instance.as_deref() == Some(instance))
+        // Global ids are server-side; the proxy id is client-side. Match the
+        // node we just made by name, then keep its creation proxy alive —
+        // dropping it would destroy the server object.
+        let global_id = cache
+            .infos()
+            .into_iter()
+            .find(|n| {
+                n.name == target.name()
+                    && n.media_class
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("Audio/"))
+            })
+            .map(|n| n.id)
+            .ok_or(PwError::NodeLost)?;
+        cache.attach_proxy(global_id, proxy);
+        // Second roundtrip: the node `info` event with the full properties
+        // (including our ownership tags) is dispatched into the cache.
+        roundtrip(mainloop, core)?;
+        let node = cache
+            .infos()
+            .into_iter()
+            .find(|n| n.bus == Some(target) && n.instance.as_deref() == Some(instance))
             .ok_or(PwError::NodeLost)?;
         results.push(SinkInfo {
             target,
-            node_id: node.info.id,
-            name: node.info.name.clone(),
+            node_id: node.id,
+            name: node.name,
             state: SinkState::Created,
         });
     }
@@ -438,16 +615,19 @@ fn ensure_sinks(
 fn cleanup(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-    registry: &pw::registry::RegistryRc,
+    cache: &RegistryCache,
     instance: &str,
 ) -> Result<u32, PwError> {
-    let owned: Vec<FoundNode> = find_nodes(mainloop, core, registry)?
+    roundtrip(mainloop, core)?;
+    let owned: Vec<u32> = cache
+        .infos()
         .into_iter()
-        .filter(|n| n.info.instance.as_deref() == Some(instance))
+        .filter(|n| n.instance.as_deref() == Some(instance))
+        .map(|n| n.id)
         .collect();
     let count = owned.len() as u32;
-    for node in owned {
-        destroy_owned(core, node)?;
+    for id in owned {
+        destroy_owned(core, cache, id)?;
     }
     if count > 0 {
         roundtrip(mainloop, core)?;
@@ -455,51 +635,13 @@ fn cleanup(
     Ok(count)
 }
 
-fn core_destroy_node(core: &pw::core::CoreRc, proxy: pw::node::Node) {
-    // Remote destruction goes through the core so the server removes the
-    // object; the returned sync just acknowledges the request.
-    let _ = core.destroy_object(proxy);
-}
-
 fn list_ports(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-    registry: &pw::registry::RegistryRc,
+    cache: &RegistryCache,
 ) -> Result<Vec<PortInfo>, PwError> {
-    let found: Rc<RefCell<Vec<PortInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    let found_clone = found.clone();
-    let listener = registry
-        .add_listener_local()
-        .global(move |global| {
-            if global.type_ != ObjectType::Port {
-                return;
-            }
-            let Some(props) = global.props else { return };
-            let node_id = props.get("node.id").and_then(|v| v.parse::<u32>().ok());
-            let Some(node_id) = node_id else { return };
-            let direction = match props.get("port.direction") {
-                Some("out") => PortDirection::Out,
-                _ => PortDirection::In,
-            };
-            let mut raw = String::new();
-            for (k, v) in props.iter() {
-                raw.push_str(&format!("{k}={v} "));
-            }
-            found_clone.borrow_mut().push(PortInfo {
-                id: global.id,
-                node_id,
-                direction,
-                name: props.get("port.name").unwrap_or("").to_string(),
-                monitor: props.get("port.monitor") == Some("true"),
-                raw,
-            });
-        })
-        .register();
     roundtrip(mainloop, core)?;
-    drop(listener);
-    Ok(Rc::try_unwrap(found)
-        .map(|c| c.into_inner())
-        .unwrap_or_default())
+    Ok(cache.port_infos())
 }
 
 fn op(e: pw::Error) -> PwError {

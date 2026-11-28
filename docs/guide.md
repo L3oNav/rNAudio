@@ -227,6 +227,11 @@ GUI launches `l3od` and, when it did, also starts the engine. If a daemon was
 already running it is reused as-is (a deliberate engine stop stays stopped).
 The daemon is detached, so closing the window never cuts audio.
 
+Add `-v` (or `--verbose`) to see debug logs in that same terminal: the flag
+switches this project's crates to `debug` (wgpu/winit stay at `warn`) and is
+forwarded to a daemon the GUI starts. `RUST_LOG=l3o_gui=trace` wins when you
+need more detail and no flag is given. Logs are written to stderr.
+
 Four tabs, all thin views over daemon state:
 
 - **Mixer** (`1`): per-bus strips with faders, meters, mute, Monitor/Stream
@@ -249,6 +254,15 @@ have nowhere to go. The background worker keeps retrying, so starting `l3od`
 later reconnects on its own without reopening the GUI.
 
 ### 5.5 What a real session looks like today
+
+On Linux, `l3od` creates one PipeWire sink per bus at startup, so the sound
+console lists `L3O Game`, `L3O Chat`, `L3O Media`, `L3O Aux`, `L3O Mic`,
+`L3O System` and `L3O Stream`. Point an application at `L3O Game` and its
+audio arrives on the Game bus (buses 0–3 are captured from their sink; Mic and
+System keep the microphone and the default output's loopback). Check with
+`pw-cli ls Node | grep L3O` or `pactl list short sinks`; `l3od -v` logs
+`bus sinks ready`. Stopping the daemon removes the sinks. `L3O Stream`
+playback and automatic app routing are still pending (see `docs/routing.md`).
 
 Per-app routing into buses (PipeWire null sinks, the OBS leg) is Phase 3 and
 **not usable yet** (`l3o-pw` lifecycle tests are red). Until it lands:

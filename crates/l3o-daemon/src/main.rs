@@ -12,8 +12,10 @@ use l3o_daemon::daemon::Daemon;
 use l3o_daemon::server;
 
 /// `--verbose` / `-v`: debug for the daemon's own crates, `warn` for the rest
-/// so a debug run is readable.
-const VERBOSE_FILTER: &str = "l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
+/// so a debug run is readable. `l3od` is the binary target (its own `main`
+/// logs), `l3o_daemon` the library.
+const VERBOSE_FILTER: &str =
+    "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
 
 fn verbose() -> bool {
     std::env::args()
@@ -69,9 +71,16 @@ fn main() -> ExitCode {
     };
     tracing::info!(socket = %path.display(), "l3od listening");
 
-    let daemon = Arc::new(Mutex::new(Daemon::load(
-        block_frames_override(),
-        DataDirs::from_env(),
-    )));
+    // The per-bus PipeWire sinks (L3O Game, L3O Chat, …) are what applications
+    // select as their output. Tolerant: without PipeWire the mixer still runs.
+    #[cfg(target_os = "linux")]
+    let daemon = {
+        let mut daemon = Daemon::load(block_frames_override(), DataDirs::from_env());
+        daemon.start_pipewire();
+        daemon
+    };
+    #[cfg(not(target_os = "linux"))]
+    let daemon = Daemon::load(block_frames_override(), DataDirs::from_env());
+    let daemon = Arc::new(Mutex::new(daemon));
     server::serve(listener, daemon)
 }

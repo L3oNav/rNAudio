@@ -48,9 +48,13 @@ bindings), with keyboard shortcuts for the primary workflows. Opening the GUI
 brings the rest up with it: if no daemon answers on the socket, it starts
 `l3od`, and when it started the daemon itself it also starts the engine, so
 the app is functional on launch. The daemon is detached, so closing the
-window keeps audio running. Accessibility scope, E2E coverage, and known
-limitations are documented in `docs/gui.md`. Tray integration and global
-hotkey registration are still pending.
+window keeps audio running. On Linux, `l3od` also creates one PipeWire sink per
+bus (`L3O Game`, `L3O Chat`, …), which is how applications select a bus as
+their output; `L3O Stream` playback and the routing rules that move apps into
+those sinks are the remaining Phase 3 work (see `docs/routing.md`).
+Accessibility scope, E2E coverage, and known limitations are documented in
+`docs/gui.md`. Tray integration and global hotkey registration are still
+pending.
 
 Not implemented yet: virtual sinks and per-app routing (PipeWire crate is
 present but its lifecycle tests are red — see the Phase 3 notes in
@@ -139,6 +143,30 @@ cargo build --workspace
 ---
 
 ## Running
+
+### Logs
+
+Logs go to **stderr**, so they stay in the terminal you launched the app
+from. `-v`/`--verbose` turns on debug output for this project's crates
+(`l3o_gui`, `l3o_daemon`, `l3od`, `l3o_io`, `l3o_engine`, `l3o_core`) and
+leaves wgpu/winit/naga at `warn` instead of drowning the useful lines:
+
+```sh
+cargo run -p l3o-gui -- -v          # app + the daemon it starts
+cargo run -p l3o-daemon -- -v       # daemon on its own
+RUST_LOG=l3o_gui=trace cargo run -p l3o-gui   # finer-grained
+RUST_LOG=debug ./target/debug/l3od            # same for the daemon
+```
+
+When `-v` starts `l3od`, it forwards `RUST_LOG` to the child, so a single flag
+covers both processes (the daemon's lines are interleaved and carry their own
+target/pid). Without `-v`, the environment variable wins; with `-v`, the flag
+wins.
+
+What a debug session shows: daemon spawn/exit and pid, each connect attempt
+and backoff, subscription setup, every UI request with its payload, daemon
+rejections with code and message, connection-state and engine-state
+transitions.
 
 The CLI binary is `l3o`:
 

@@ -78,7 +78,9 @@ pub fn ensure_daemon() -> DaemonStart {
     if verbose() && std::env::var_os("RUST_LOG").is_none() {
         command.env(
             "RUST_LOG",
-            "l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn",
+            // `l3od` is the binary target (its own startup logs);
+            // `l3o_daemon` is the library.
+            "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn",
         );
     }
     match command.spawn() {
