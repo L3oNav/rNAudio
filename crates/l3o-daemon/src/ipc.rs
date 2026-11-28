@@ -77,6 +77,13 @@ pub enum Request {
     GetConfig,
     /// Physical output devices the daemon can play to, for the settings menu.
     ListOutputDevices,
+    /// Route one bus to its own physical output device (`None` = the Monitor
+    /// mix). Takes effect immediately: the daemon restarts the engine when it
+    /// is running, because output devices are opened at engine start.
+    SetBusOutput {
+        id: u32,
+        device: Option<String>,
+    },
     SetConfig {
         patch: ConfigPatch,
     },
@@ -382,6 +389,10 @@ mod tests {
             Request::ListPresets,
             Request::GetConfig,
             Request::ListOutputDevices,
+            Request::SetBusOutput {
+                id: 0,
+                device: Some("Analog Output - Razer".into()),
+            },
             Request::SetConfig {
                 patch: crate::config::ConfigPatch::default(),
             },

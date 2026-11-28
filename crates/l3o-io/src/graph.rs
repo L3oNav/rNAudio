@@ -233,6 +233,10 @@ pub struct RenderGraph {
     device_pending_len: usize,
     /// f32 staging for the current callback buffer.
     callback_staging: Vec<f32>,
+    /// Bus → direct-output slot (see [`crate::fanout::plan`]).
+    direct_routing: Vec<(BusId, usize)>,
+    /// One feed per direct-output slot, pushed after every engine block.
+    direct_feeds: Vec<crate::fanout::DirectFeed>,
     stats: RenderStats,
 }
 
@@ -272,8 +276,22 @@ impl RenderGraph {
             device_pending: vec![0.0; pending_cap],
             device_pending_len: 0,
             callback_staging: vec![0.0; staging_frames * MAX_CHANNELS],
+            direct_routing: Vec::new(),
+            direct_feeds: Vec::new(),
             stats: RenderStats::default(),
         })
+    }
+
+    /// Installs the per-bus direct-output plan. Must be called before the
+    /// graph moves into the audio callback; it allocates once.
+    pub fn set_direct_outputs(
+        &mut self,
+        routing: Vec<(BusId, usize)>,
+        feeds: Vec<crate::fanout::DirectFeed>,
+    ) {
+        self.accum.set_direct_outputs(feeds.len());
+        self.direct_routing = routing;
+        self.direct_feeds = feeds;
     }
 
     pub fn block_frames(&self) -> usize {
@@ -391,15 +409,26 @@ impl RenderGraph {
         self.stats.blocks_rendered.fetch_add(1, Ordering::Relaxed);
 
         self.accum.clear();
-        // Borrow split: engine and sources are disjoint fields.
+        // Borrow split: engine, sources, routing and accum are disjoint fields.
         let engine = &mut self.engine;
+        let routing = &self.direct_routing;
         for source in &mut self.sources {
             source.denoiser.process(&mut source.block, MAX_CHANNELS);
+            let slot = routing
+                .iter()
+                .find(|(bus, _)| *bus == source.bus)
+                .map(|(_, slot)| *slot);
             let mut block = std::mem::take(&mut source.block);
-            engine.process(source.bus, &mut block, &mut self.accum);
+            engine.process_routed(source.bus, &mut block, &mut self.accum, slot);
             source.block = block;
         }
         engine.finish(&mut self.accum);
+
+        for (slot, feed) in self.direct_feeds.iter_mut().enumerate() {
+            if let Some(stems) = self.accum.direct.get(slot) {
+                feed.push(stems);
+            }
+        }
 
         adapt_channels(&self.accum.monitor, MAX_CHANNELS, &mut self.device_block)
             .expect("engine output is stereo-adaptable");

@@ -20,11 +20,14 @@ pub enum EngineError {
     InvalidPreset(#[from] PresetError),
 }
 
-/// Per-block accumulator for both mixes.
+/// Per-block accumulator for both mixes plus per-bus direct outputs.
 #[derive(Debug, Clone)]
 pub struct MixAccumulator {
     pub monitor: Vec<f32>,
     pub stream: Vec<f32>,
+    /// One buffer per direct-output slot: buses assigned to the same physical
+    /// device share a slot (see `l3o_io::fanout::plan`).
+    pub direct: Vec<Vec<f32>>,
 }
 
 impl MixAccumulator {
@@ -33,12 +36,27 @@ impl MixAccumulator {
         Self {
             monitor: vec![0.0; len],
             stream: vec![0.0; len],
+            direct: Vec::new(),
+        }
+    }
+
+    /// Sizes the direct-output slots. Called when the routing changes, never
+    /// from the render path.
+    pub fn set_direct_outputs(&mut self, slots: usize) {
+        let len = self.monitor.len();
+        self.direct.resize_with(slots, || vec![0.0; len]);
+        for slot in &mut self.direct {
+            slot.resize(len, 0.0);
+            slot.fill(0.0);
         }
     }
 
     pub fn clear(&mut self) {
         self.monitor.fill(0.0);
         self.stream.fill(0.0);
+        for slot in &mut self.direct {
+            slot.fill(0.0);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -307,6 +325,19 @@ impl Engine {
     ///
     /// `input` is modified in place (bus gain is applied before the sends).
     pub fn process(&mut self, id: BusId, input: &mut [f32], out: &mut MixAccumulator) {
+        self.process_routed(id, input, out, None);
+    }
+
+    /// Like [`Engine::process`], but a bus with a direct-output slot leaves
+    /// the Monitor mix: its post-fader signal goes to `out.direct[slot]` and
+    /// only the Stream send still applies (a direct bus is still streamable).
+    pub fn process_routed(
+        &mut self,
+        id: BusId,
+        input: &mut [f32],
+        out: &mut MixAccumulator,
+        direct_slot: Option<usize>,
+    ) {
         let Some(index) = self.buses.iter().position(|b| b.bus.id == id) else {
             return;
         };
@@ -318,19 +349,32 @@ impl Engine {
         runtime.gain.process(&mut block);
         runtime.chain.process(&mut block);
 
-        // Send gains run through the smoothed nodes too; a scratch copy keeps
-        // the two mixes independent without allocating on the render path.
-        self.scratch.copy_from_slice(input);
-        let mut monitor_block = AudioBlock::new(&mut self.scratch, channels, sample_rate);
-        runtime.send_monitor.process(&mut monitor_block);
-        for (dst, src) in out.monitor.iter_mut().zip(self.scratch.iter()) {
-            *dst += *src;
+        // A slot index that the accumulator does not have would silently drop
+        // the bus, so only leave the monitor mix when the slot really exists.
+        let direct = direct_slot.filter(|slot| *slot < out.direct.len());
+        if let Some(slot) = direct {
+            for (dst, src) in out.direct[slot].iter_mut().zip(input.iter()) {
+                *dst += *src;
+            }
         }
 
+        // Send gains run through the smoothed nodes too; a scratch copy keeps
+        // the two mixes independent without allocating on the render path.
         self.scratch.copy_from_slice(input);
         let mut stream_block = AudioBlock::new(&mut self.scratch, channels, sample_rate);
         runtime.send_stream.process(&mut stream_block);
         for (dst, src) in out.stream.iter_mut().zip(self.scratch.iter()) {
+            *dst += *src;
+        }
+
+        if direct.is_some() {
+            return;
+        }
+
+        self.scratch.copy_from_slice(input);
+        let mut monitor_block = AudioBlock::new(&mut self.scratch, channels, sample_rate);
+        runtime.send_monitor.process(&mut monitor_block);
+        for (dst, src) in out.monitor.iter_mut().zip(self.scratch.iter()) {
             *dst += *src;
         }
     }
@@ -351,6 +395,18 @@ impl Engine {
         } else {
             let mut monitor = AudioBlock::new(&mut out.monitor, self.channels, self.sample_rate);
             self.master_monitor.process(&mut monitor);
+        }
+
+        // Direct outputs bypass the mixes but follow the monitor master's
+        // level (read once per block, without advancing its ramp), so panic —
+        // which mutes that master — silences them as well.
+        let direct_gain = self.master_monitor.current();
+        if direct_gain != 1.0 {
+            for slot in &mut out.direct {
+                for sample in slot.iter_mut() {
+                    *sample *= direct_gain;
+                }
+            }
         }
     }
 }
@@ -475,6 +531,83 @@ mod tests {
         let mut input = vec![1.0f32; 4];
         engine.process(BusId(99), &mut input, &mut out);
         assert!(out.monitor.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn direct_bus_leaves_monitor_and_reaches_its_slot() {
+        let preset = Preset::default();
+        let mut engine = engine(&preset);
+        engine.prepare(4);
+        let mut out = MixAccumulator::new(4, 2);
+        out.set_direct_outputs(1);
+
+        let mut input = vec![0.25f32; 8];
+        engine.process_routed(BusId(0), &mut input, &mut out, Some(0));
+
+        assert!(
+            out.direct[0].iter().all(|s| (*s - 0.25).abs() < 1e-6),
+            "post-fader bus signal lands in its slot"
+        );
+        assert!(
+            out.monitor.iter().all(|s| *s == 0.0),
+            "a direct bus must not also play in the Monitor mix"
+        );
+        assert!(
+            out.stream.iter().any(|s| *s != 0.0),
+            "the Stream send still applies to a direct bus"
+        );
+    }
+
+    #[test]
+    fn direct_bus_follows_its_fader() {
+        let mut preset = Preset::default();
+        preset.bus_mut(BusId(0)).unwrap().gain_db = -6.0;
+        let mut engine = engine(&preset);
+        engine.prepare(4);
+        let mut out = MixAccumulator::new(4, 2);
+        out.set_direct_outputs(1);
+
+        let mut input = vec![1.0f32; 8];
+        engine.process_routed(BusId(0), &mut input, &mut out, Some(0));
+
+        let expected = l3o_core::db_to_linear(-6.0);
+        assert!(out.direct[0].iter().all(|s| (*s - expected).abs() < 1e-4));
+    }
+
+    #[test]
+    fn direct_slot_is_silenced_with_the_monitor_master() {
+        let mut preset = Preset::default();
+        preset.master.monitor_muted = true;
+        let mut engine = engine(&preset);
+        engine.prepare(64);
+        let mut out = MixAccumulator::new(64, 2);
+        out.set_direct_outputs(1);
+
+        // Let the 10 ms ramp settle on the muted target.
+        for _ in 0..3 {
+            out.clear();
+            let mut input = vec![0.5f32; 128];
+            engine.process_routed(BusId(0), &mut input, &mut out, Some(0));
+            engine.finish(&mut out);
+        }
+
+        assert!(
+            out.direct[0].iter().all(|s| s.abs() < 1e-6),
+            "panic mutes a direct bus through the monitor master"
+        );
+    }
+
+    #[test]
+    fn missing_direct_slot_keeps_the_bus_in_the_monitor_mix() {
+        let preset = Preset::default();
+        let mut engine = engine(&preset);
+        engine.prepare(2);
+        let mut out = MixAccumulator::new(2, 2);
+
+        let mut input = vec![0.5f32; 4];
+        engine.process_routed(BusId(0), &mut input, &mut out, Some(3));
+
+        assert!(out.monitor.iter().any(|s| *s != 0.0));
     }
 
     #[test]

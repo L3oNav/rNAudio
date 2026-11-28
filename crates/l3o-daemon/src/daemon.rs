@@ -260,6 +260,7 @@ impl Daemon {
                     })?,
                 }),
             )),
+            Request::SetBusOutput { id, device } => self.set_bus_output(id, device),
             Request::SetConfig { patch } => {
                 self.config
                     .apply_patch(patch)
@@ -342,10 +343,22 @@ impl Daemon {
                 .send(Control::SetHearStream { enabled: true })
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         }
+        let bus_outputs: Vec<l3o_io::BusOutput> = self
+            .current_preset
+            .buses
+            .iter()
+            .filter_map(|bus| {
+                bus.output.as_ref().map(|device| l3o_io::BusOutput {
+                    bus: bus.id,
+                    device: device.clone(),
+                })
+            })
+            .collect();
         match l3o_io::start_device_run(
             self.config.input_device.clone(),
             None,
             self.config.output_device.clone(),
+            bus_outputs,
             engine,
             self.block_frames,
         ) {
@@ -368,6 +381,51 @@ impl Daemon {
         self.sender = None;
         self.run = None;
         self.failed = false;
+    }
+
+    /// Routes one bus to its own physical output (`None` = the Monitor mix).
+    ///
+    /// Device routing is not an engine control: devices are opened when the
+    /// engine starts, so a running engine is restarted (a short audio gap)
+    /// instead of silently keeping the old routing.
+    fn set_bus_output(
+        &mut self,
+        id: u32,
+        device: Option<String>,
+    ) -> Result<(StatusReport, Option<ResultBody>), ErrorReport> {
+        self.gate_panic()?;
+        self.known_bus(id)?;
+
+        let device = device
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+
+        let previous = self
+            .current_preset
+            .bus(BusId(id))
+            .and_then(|b| b.output.clone());
+        {
+            let bus = self
+                .current_preset
+                .bus_mut(BusId(id))
+                .expect("checked above");
+            bus.output = device;
+        }
+        // Reuse the preset rules (bounded, non-blank, no control characters)
+        // and roll back on rejection so a bad name changes nothing.
+        if let Err(rejected) = self.current_preset.validate() {
+            self.current_preset
+                .bus_mut(BusId(id))
+                .expect("checked above")
+                .output = previous;
+            return Err(err(ErrorCode::InvalidParameter, rejected.to_string()));
+        }
+
+        if self.run.is_some() {
+            self.stop_engine();
+            return self.start_engine();
+        }
+        Ok((self.status(), None))
     }
 
     fn load_preset(
@@ -691,6 +749,71 @@ mod tests {
             }),
             Err(ErrorReport {
                 code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn set_bus_output_routes_and_validates() {
+        let mut d = daemon();
+        let status = ok_status(d.handle(Request::SetBusOutput {
+            id: 0,
+            device: Some("  Analog Output - Razer  ".into()),
+        }));
+        assert_eq!(
+            status.buses[0].output.as_deref(),
+            Some("Analog Output - Razer"),
+            "names are trimmed and echoed in the status"
+        );
+        assert_eq!(
+            d.current_preset.bus(BusId(0)).unwrap().output.as_deref(),
+            Some("Analog Output - Razer")
+        );
+
+        // Back to the Monitor mix.
+        let status = ok_status(d.handle(Request::SetBusOutput {
+            id: 0,
+            device: None,
+        }));
+        assert_eq!(status.buses[0].output, None);
+
+        // Unknown bus and unusable names change nothing.
+        assert!(matches!(
+            d.handle(Request::SetBusOutput {
+                id: 99,
+                device: Some("Razer".into()),
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+        let before = d.current_preset.clone();
+        assert!(matches!(
+            d.handle(Request::SetBusOutput {
+                id: 1,
+                device: Some("bad\u{7}name".into()),
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::InvalidParameter,
+                ..
+            })
+        ));
+        assert_eq!(d.current_preset, before);
+    }
+
+    #[test]
+    fn set_bus_output_is_rejected_while_panicked() {
+        let mut d = daemon();
+        d.panicked = true;
+        assert!(matches!(
+            d.handle(Request::SetBusOutput {
+                id: 0,
+                device: None,
+            }),
+            Err(ErrorReport {
+                code: ErrorCode::Panicked,
                 ..
             })
         ));

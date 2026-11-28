@@ -7,6 +7,7 @@
 
 pub mod capture;
 pub mod convert;
+pub mod fanout;
 pub mod graph;
 pub mod output;
 pub mod run;
@@ -15,6 +16,7 @@ pub use capture::{
     CaptureDeviceInfo, ProcessEntry, capabilities_report, list_capture_devices, list_processes,
 };
 pub use convert::{ConvertError, LinearResampler, adapt_channels, to_device_samples};
+pub use fanout::{BusOutput, DirectCounters, DirectOutputStats};
 pub use graph::{
     CaptureChunk, RenderGraph, RenderStats, RenderStatsSnapshot, SourceSnapshot, SourceTelemetry,
     chunk_queue,

@@ -217,6 +217,11 @@ pub enum Message {
     BlockFramesSelected(u32),
     /// A device name from the dropdown; empty means the system default.
     OutputDeviceSelected(String),
+    /// Per-bus physical output; `None` keeps the bus in the Monitor mix.
+    BusOutputSelected {
+        id: u32,
+        device: Option<String>,
+    },
     PanicShortcutChanged(String),
     HearStreamShortcutChanged(String),
     ApplyConfig,
@@ -443,6 +448,9 @@ impl L3oApp {
                 if let Some(draft) = &mut self.settings {
                     draft.output_device = device;
                 }
+            }
+            Message::BusOutputSelected { id, device } => {
+                self.send(Request::SetBusOutput { id, device });
             }
             Message::PanicShortcutChanged(shortcut) => {
                 if let Some(draft) = &mut self.settings {
@@ -1069,6 +1077,45 @@ impl L3oApp {
             .find(|choice| choice.0 == draft.output_device)
             .cloned();
 
+        // One row per bus: its own physical output, or the Monitor mix.
+        let mut bus_rows = column![].spacing(6);
+        for bus in self.model.buses() {
+            let mut options = vec![Choice(
+                None::<String>,
+                self.t(keys::SETTINGS_BUS_OUTPUT_MONITOR).to_string(),
+            )];
+            options.extend(self.model.output_devices.iter().map(|device| {
+                let label = if device.is_default {
+                    format!(
+                        "{} ({})",
+                        device.name,
+                        self.t(keys::SETTINGS_OUTPUT_DEFAULT_MARK)
+                    )
+                } else {
+                    device.name.clone()
+                };
+                Choice(Some(device.name.clone()), label)
+            }));
+            let selected = options
+                .iter()
+                .find(|choice| choice.0 == bus.output)
+                .cloned();
+            let id = bus.id.0;
+            bus_rows = bus_rows.push(
+                row![
+                    text(bus.name.as_str()).width(Length::Fixed(80.0)),
+                    pick_list(options, selected, move |choice: Choice<Option<String>>| {
+                        Message::BusOutputSelected {
+                            id,
+                            device: choice.0,
+                        }
+                    }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
         let changed = draft.patch(config) != ConfigPatch::default();
         let mut apply = button(self.t(keys::COMMON_APPLY));
         if changed {
@@ -1115,6 +1162,13 @@ impl L3oApp {
             .spacing(8)
             .align_y(Alignment::Center),
             text(self.t(keys::SETTINGS_OUTPUT_ON_START)).size(11),
+            rule::horizontal(1.0),
+            text(self.t(keys::SETTINGS_BUS_OUTPUTS))
+                .size(16)
+                .font(bold()),
+            text(self.t(keys::SETTINGS_BUS_OUTPUTS_HINT)).size(11),
+            bus_rows,
+            rule::horizontal(1.0),
             row![
                 text(self.t(keys::SETTINGS_SHORTCUT_PANIC)),
                 text_input("", &draft.panic_shortcut).on_input(Message::PanicShortcutChanged),

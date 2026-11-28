@@ -202,6 +202,11 @@ protocol (`l3o_daemon::ipc::Request`) additionally covers:
   the daemon (the same cpal names the engine uses), so the settings menu can
   offer a list instead of a free-text field. The selected `output_device` is
   read when the engine starts, so a change applies on the next start.
+- **Per-bus outputs**: `SetBusOutput { id, device }` routes one bus to its own
+  physical device (`None` = the Monitor mix). Unlike `output_device` this is an
+  engine-level routing change, so the daemon restarts a running engine to apply
+  it immediately; devices are opened at engine start. The routing is stored on
+  the bus, so it travels in presets and in every `StatusReport`.
 - **Subscriptions**: `Subscribe` switches a connection to push mode for live
   meters/status (30–60 Hz).
 - **Safety**: `Panic` (sticky global mute that rejects mutating requests
@@ -228,8 +233,9 @@ Four tabs, all thin views over daemon state:
   send toggles, and the two master sections.
 - **Rack** (`2`): per-bus effect chain with bypass/reorder/reset.
 - **Presets** (`3`): load/save/remove/list.
-- **Settings** (`4`): language (EN/ES), theme, block size, devices, hotkey
-  bindings.
+- **Settings** (`4`): language (EN/ES), theme, block size, the system output
+  device, **per-bus physical outputs** (each bus to its own device or to the
+  Monitor mix), and hotkey bindings.
 
 Shortcuts: `1`–`4` switch tabs, `Ctrl+H` toggles "hear the stream",
 `Ctrl+P` toggles global panic. The daemon stays authoritative: rejected ops

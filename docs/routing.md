@@ -108,11 +108,16 @@ into the release matrix.
   gives them.
 - Routing that users change _outside_ L3O while the daemon runs is respected
   until the stream restarts or a rule/manual move re-evaluates it.
-- **Per-bus physical outputs are not part of this design.** The engine renders
-  one Monitor mix to the selected physical device and one Stream mix to the
-  `L3O Stream` sink; a bus is not tied to its own sound card. Sending each bus
-  to a different physical device would need one output stream per device with
-  independent clocks (FIFO + resampler per output) or per-bus PipeWire
-  playback streams. Both are post-Phase-3 decisions, not a GUI change: today
-  the per-bus routing controls are the two sends (Monitor/Stream), and the
-  physical output is a single settings choice.
+- **Per-bus physical outputs** are implemented in `l3o-io::fanout`, below the
+  PipeWire layer: a bus assigned to its own device (Settings, per bus) leaves
+  the Monitor mix and is played by a dedicated cpal stream. There is still one
+  render clock — the Monitor device callback runs the engine and pushes each
+  direct stem into that device's bounded ring, and the device drains it in its
+  own callback. On PipeWire every stream hangs off the same graph clock, so the
+  rings only absorb scheduling jitter; on bare `hw:` devices the clocks really
+  are independent and the rings absorb drift up to their capacity, with
+  underruns/overruns counted instead of blocking. Direct buses still feed the
+  Stream send and are silenced by panic through the monitor master.
+- **A bus output is still not a device apps can target.** The `L3O Game` sink
+  — the thing a game selects as its output — is the Phase 3 piece above and
+  remains unimplemented while its tests are red.

@@ -29,6 +29,9 @@ use crate::graph::{CaptureChunk, RenderGraph, RenderStats, SourceSnapshot, Sourc
 /// drops the streams.
 pub struct DeviceRun {
     _output: cpal::Stream,
+    /// One extra cpal stream per bus assigned to its own device.
+    _direct: Vec<cpal::Stream>,
+    direct_counters: Vec<crate::fanout::DirectCounters>,
     pollers: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     stats: RenderStats,
@@ -40,6 +43,14 @@ impl DeviceRun {
     /// Live render statistics (updated by the output callback).
     pub fn stats(&self) -> RenderStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Ring health of every per-bus direct output, for `Status`.
+    pub fn direct_stats(&self) -> Vec<crate::fanout::DirectOutputStats> {
+        self.direct_counters
+            .iter()
+            .map(|counters| counters.snapshot())
+            .collect()
     }
 
     /// Per-source telemetry (peak/RMS/underflow/stall), callback-updated.
@@ -74,11 +85,15 @@ impl Drop for DeviceRun {
 /// physical output, and starts rendering the mixer through it.
 ///
 /// - `mic_device` / `system_device`: flexaudio device IDs (`None` = default).
-/// - `output_device`: exact cpal device name (`None` = default output).
+/// - `output_device`: exact cpal device name (`None` = default output). This is
+///   the Monitor device and the render clock.
+/// - `bus_outputs`: buses routed to their own physical devices. Each distinct
+///   device gets its own cpal stream, fed from the Monitor callback.
 pub fn start(
     mic_device: Option<String>,
     system_device: Option<String>,
     output_device: Option<String>,
+    bus_outputs: Vec<crate::fanout::BusOutput>,
     engine: Engine,
     block_frames: usize,
 ) -> Result<DeviceRun, IoError> {
@@ -92,14 +107,47 @@ pub fn start(
             .default_output_device()
             .ok_or(IoError::NoOutputDevice)?,
     };
+    let monitor_name = device.name().ok();
     let config = device.default_output_config()?;
     let device_rate = config.sample_rate().0;
     let device_channels = config.channels() as usize;
     let sample_format = config.sample_format();
     let stream_config = config.config();
 
+    let (direct_devices, direct_routing) =
+        crate::fanout::plan(bus_outputs.iter(), monitor_name.as_deref());
+
+    let mut direct_streams = Vec::new();
+    let mut direct_feeds = Vec::new();
+    let mut direct_counters = Vec::new();
+    for (slot, name) in direct_devices.iter().enumerate() {
+        let direct_device = host
+            .output_devices()?
+            .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+            .ok_or_else(|| IoError::DeviceNotFound(name.clone()))?;
+        let direct_config = direct_device.default_output_config()?;
+        let direct_format = direct_config.sample_format();
+        let (feed, sink, counters) = crate::fanout::direct_output(
+            slot,
+            name,
+            direct_config.sample_rate().0,
+            direct_config.channels() as usize,
+            block_frames,
+        )
+        .map_err(|err| IoError::UnsupportedFormat(err.to_string()))?;
+        direct_streams.push(build_direct_stream(
+            &direct_device,
+            &direct_config.config(),
+            direct_format,
+            sink,
+        )?);
+        direct_feeds.push(feed);
+        direct_counters.push(counters);
+    }
+
     let mut graph = RenderGraph::new(engine, block_frames, device_rate, device_channels, 8192)
         .map_err(|err| IoError::UnsupportedFormat(err.to_string()))?;
+    graph.set_direct_outputs(direct_routing, direct_feeds);
     let engine_latency_ms = graph.engine_latency_ms();
     let (stats, source_telemetry) = graph.telemetry_handles();
 
@@ -125,9 +173,14 @@ pub fn start(
 
     let output = build_output_stream(&device, &stream_config, sample_format, graph)?;
     output.play()?;
+    for stream in &direct_streams {
+        stream.play()?;
+    }
 
     Ok(DeviceRun {
         _output: output,
+        _direct: direct_streams,
+        direct_counters,
         pollers,
         stop,
         stats,
@@ -187,6 +240,42 @@ fn build_output_stream(
             device.build_output_stream(
                 config,
                 move |data: &mut [$t], _: &cpal::OutputCallbackInfo| graph.render(data),
+                err_fn,
+                None,
+            )
+        }};
+    }
+    match format {
+        cpal::SampleFormat::I8 => build!(i8),
+        cpal::SampleFormat::I16 => build!(i16),
+        cpal::SampleFormat::I24 => build!(cpal::I24),
+        cpal::SampleFormat::I32 => build!(i32),
+        cpal::SampleFormat::I64 => build!(i64),
+        cpal::SampleFormat::U8 => build!(u8),
+        cpal::SampleFormat::U16 => build!(u16),
+        cpal::SampleFormat::U32 => build!(u32),
+        cpal::SampleFormat::U64 => build!(u64),
+        cpal::SampleFormat::F32 => build!(f32),
+        cpal::SampleFormat::F64 => build!(f64),
+        other => return Err(IoError::UnsupportedFormat(format!("{other:?}"))),
+    }
+    .map_err(IoError::from)
+}
+
+/// One extra device stream: drains its direct-output ring into the callback.
+fn build_direct_stream(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    sink: crate::fanout::DirectSink,
+) -> Result<cpal::Stream, IoError> {
+    let err_fn = |err| tracing::error!(%err, "direct output stream error");
+    macro_rules! build {
+        ($t:ty) => {{
+            let mut sink = sink;
+            device.build_output_stream(
+                config,
+                move |data: &mut [$t], _: &cpal::OutputCallbackInfo| sink.fill(data),
                 err_fn,
                 None,
             )

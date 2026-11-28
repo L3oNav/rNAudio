@@ -26,6 +26,9 @@ pub const CANONICAL_SAMPLE_RATE: u32 = 48_000;
 /// Stereo for v1. Multichannel layouts come later.
 pub const MAX_CHANNELS: usize = 2;
 
+/// Upper bound for an output device name stored in a preset.
+pub const MAX_DEVICE_NAME_LEN: usize = 256;
+
 /// Stable identifier for a mixer channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -135,6 +138,11 @@ pub struct Bus {
     /// rack state the user saved. `default` keeps old presets loadable.
     #[serde(default)]
     pub chain_bypassed: bool,
+    /// Physical output device this bus is played on instead of the Monitor
+    /// mix. `None` keeps the bus in the Monitor/Stream mixes (the default).
+    /// `default` keeps old presets loadable.
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 impl Bus {
@@ -147,6 +155,7 @@ impl Bus {
             sends: Sends::default(),
             effects: Vec::new(),
             chain_bypassed: false,
+            output: None,
         }
     }
 
@@ -229,6 +238,9 @@ impl Preset {
             check_gain("bus gain", bus.gain_db)?;
             check_gain("monitor send", bus.sends.monitor.gain_db)?;
             check_gain("stream send", bus.sends.stream.gain_db)?;
+            if let Some(output) = &bus.output {
+                check_device_name(output)?;
+            }
             effects::validate_chain(&bus.effects)?;
         }
         check_gain("master monitor gain", self.master.monitor_gain_db)?;
@@ -252,6 +264,19 @@ fn check_gain(what: &str, db: f32) -> Result<(), PresetError> {
     Ok(())
 }
 
+/// Device names come from cpal, so they are opaque strings; reject the two
+/// shapes that cannot be a device name (empty/blanks and control characters)
+/// and cap the length so a preset stays bounded.
+fn check_device_name(name: &str) -> Result<(), PresetError> {
+    if name.trim().is_empty()
+        || name.len() > MAX_DEVICE_NAME_LEN
+        || name.chars().any(char::is_control)
+    {
+        return Err(PresetError::InvalidDeviceName(name.to_string()));
+    }
+    Ok(())
+}
+
 /// Why a preset cannot be used by the engine.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum PresetError {
@@ -263,6 +288,9 @@ pub enum PresetError {
 
     #[error("invalid effect chain: {0}")]
     InvalidEffects(#[from] EffectError),
+
+    #[error("invalid output device name: {0:?}")]
+    InvalidDeviceName(String),
 }
 
 impl Default for Preset {
@@ -368,6 +396,28 @@ mod tests {
         let mut preset = Preset::default();
         preset.buses.push(Bus::new(0, "Duplicate"));
         assert_eq!(preset.validate(), Err(PresetError::DuplicateBusId(0)));
+    }
+
+    #[test]
+    fn validate_rejects_bad_output_device_names() {
+        let mut preset = Preset::default();
+        preset.buses[0].output = Some("   ".into());
+        assert!(matches!(
+            preset.validate(),
+            Err(PresetError::InvalidDeviceName(_))
+        ));
+
+        let mut preset = Preset::default();
+        preset.buses[0].output = Some("bad\u{7}name".into());
+        assert!(matches!(
+            preset.validate(),
+            Err(PresetError::InvalidDeviceName(_))
+        ));
+
+        // A real cpal name (spaces, dash, digits) is accepted.
+        let mut preset = Preset::default();
+        preset.buses[0].output = Some("Analog Output - Razer".into());
+        assert_eq!(preset.validate(), Ok(()));
     }
 
     #[test]

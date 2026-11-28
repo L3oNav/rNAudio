@@ -113,6 +113,15 @@ Recorded manually for the release matrix (cannot run in headless CI):
 
 ## Known limitations
 
+- Per-bus physical outputs: Settings can route each bus to its own device. A
+  bus with a non-Monitor device leaves the Monitor mix (its Stream send still
+  applies, and panic silences it through the monitor master). Applying a change
+  restarts the engine, so the audio drops for the device-open time. The extra
+  device streams ring-buffer into the render clock; on raw ALSA `hw:` devices
+  their clock is independent, so drift surfaces as counted underruns/overruns
+  rather than being resampled away. Per-bus outputs are _destinations_: apps
+  still cannot target a `L3O Game` device until Phase 3 sinks land.
+
 - Per-effect bypass state is not echoed back in `StatusReport`; the rack
   shows chain structure and applies bypass/reorder optimistically, with
   rejection surfaced via the reconciliation banner.
