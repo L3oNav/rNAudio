@@ -21,3 +21,6 @@ l3o-daemon = { path = "../l3o-daemon" }
 l3o-io = { path = "../l3o-io" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

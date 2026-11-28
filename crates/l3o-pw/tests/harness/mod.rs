@@ -179,6 +179,9 @@ fn headless_config() -> &'static str {
     //   registry hands out no globals and clients hang.
     // - module-link-factory lets the tests (and l3o-pw) create links on a
     //   session-manager-less daemon.
+    // - module-adapter provides the `adapter` factory l3o-pw uses for the
+    //   bus sinks, so tests exercise the same nodes production creates
+    //   (monitor ports and a working volume parameter).
     // `module-rt` is omitted: headless it blocks ~25 s on a rtkit D-Bus
     // call before later modules (and the socket) appear, and null sinks
     // need no realtime scheduling. SPA config strings do not support
@@ -204,6 +207,7 @@ context.modules = [
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-spa-node-factory }
     { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-adapter }
     { name = libpipewire-module-access }
 ]
 

@@ -2129,6 +2129,7 @@ dependencies = [
  "l3o-core",
  "l3o-daemon",
  "l3o-io",
+ "libc",
  "tracing",
  "tracing-subscriber",
 ]

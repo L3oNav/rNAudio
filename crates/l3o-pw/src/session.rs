@@ -496,16 +496,33 @@ fn create_sink(
         *pw::keys::NODE_NAME => target.name(),
         *pw::keys::NODE_DESCRIPTION => target.name(),
         *pw::keys::MEDIA_CLASS => "Audio/Sink",
+        "audio.position" => "FL,FR",
+        *pw::keys::NODE_VIRTUAL => "true",
+        // The daemon captures the bus from these monitor ports; keep the tap
+        // independent from whatever volume the user sets in the mixer.
+        "monitor.channel-volumes" => "false",
+        // Never let WirePlumber pick a bus sink as the system default.
+        "priority.session" => "0",
         tags::INSTANCE => instance,
         tags::BUS => target.bus_tag(),
     };
-    // `spa-node-factory` creates the null-audio-sink node directly; the
-    // ownership tags travel in the node's `info` properties (see the
-    // registry cache), not in the registry global summary.
+    // `adapter` wraps the null sink in an audio adapter. That is what adds the
+    // monitor output ports (captured per bus) and the `Props` handling behind
+    // volume/mute, i.e. what makes the node a real sink for the desktop mixer.
+    // A bare `spa-node-factory` node has neither: zero output ports and no
+    // volume parameter (it reads as 0 % and muted).
     //
     // The returned proxy id is client-side; the server global id is different
     // (see `ensure_sinks`, which matches the node by name).
-    core.create_object("spa-node-factory", &props).map_err(op)
+    match core.create_object("adapter", &props) {
+        Ok(proxy) => Ok(proxy),
+        Err(err) => {
+            // Headless test daemons do not load `module-adapter`; the bare
+            // node is enough to exercise ownership and the lifecycle there.
+            tracing::debug!(%err, bus = target.bus_tag(), "no adapter factory; creating a bare sink node");
+            core.create_object("spa-node-factory", &props).map_err(op)
+        }
+    }
 }
 
 fn create_foreign(core: &pw::core::CoreRc, name: &str) -> Result<pw::node::Node, PwError> {

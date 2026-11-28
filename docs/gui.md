@@ -9,23 +9,33 @@ verified, and where the limits are.
 
 Opening the app is enough to have a working mixer:
 
-1. On boot the GUI tries to connect to `$XDG_RUNTIME_DIR/l3o/control.sock`.
-2. If nothing answers, it launches `l3od` and waits up to 3 s for the socket
-   to accept a connection. The binary is `$L3O_DAEMON` if set, otherwise the
-   `l3od` sitting next to the GUI executable (`cargo run` and installed
-   layouts keep both together), otherwise `l3od` from `PATH`.
-3. The first successful connection fetches config and presets. If the GUI was
+1. On boot the GUI asks `$XDG_RUNTIME_DIR/l3o/control.sock` for `Status`.
+   A bare connect is not enough — a wedged daemon accepts and closes — so
+   only a parsed `Status` reply counts as "running".
+2. If no daemon answers, a socket still held by our own `l3od` is stopped
+   (SIGTERM, then SIGKILL), and `l3od` is launched. The binary is
+   `$L3O_DAEMON` if set, otherwise the `l3od` sitting next to the GUI
+   executable or in one of its two parent directories (`cargo run` keeps both
+   in `target/<profile>/`; examples live one level deeper), otherwise `l3od`
+   from `PATH`. Build it with `cargo build -p l3o-daemon --bins` — the GUI
+   logs a hint when the binary is missing.
+3. A foreign process holding the socket is never signalled: the GUI warns and
+   leaves it alone.
+4. The first successful connection fetches config and presets. If the GUI was
    the one that started the daemon, it also sends `EngineStart`; a daemon that
    was already running keeps whatever engine state its user chose, including a
    deliberate stop.
-4. If the launch fails (binary missing, daemon cannot bind) the reason is
+5. If the launch fails (binary missing, daemon cannot bind) the reason is
    logged and shown in the reconciliation banner instead of being swallowed.
 
-The daemon is spawned detached on purpose: it owns the engine, so it outlives
-this window — close the GUI to free the screen and the audio keeps rendering;
-reopen it and the same daemon is reused. `server::bind` refuses a socket that
-another daemon is already serving, so launching the GUI twice can never end up
-with two engines writing to the same output.
+The daemon is spawned detached on purpose — its own process group, inherited
+stderr — because it owns the engine: Ctrl-C in the launching terminal or
+closing the window/terminal must not take the audio down. Close the GUI to
+free the screen and the audio keeps rendering; reopen it and the same daemon
+is reused.
+`server::bind` refuses a socket that another daemon is already serving, so
+launching the GUI twice can never end up with two engines writing to the same
+output.
 
 ## Accessibility
 
@@ -102,11 +112,10 @@ Fully automated in CI today:
 Recorded manually for the release matrix (cannot run in headless CI):
 
 - **mixer → DSP → app routing → OBS** end-to-end with real hardware and OBS.
-  App routing and the OBS path depend on Phase 3 (`l3o-pw`), whose lifecycle
-  tests are still red (the client connection drops right after the first
-  `create_object`; see the Phase 3 notes in `docs/routing.md` and the server
-  log evidence in the session notes). Until that lands, the OBS leg of this
-  journey is manual-only.
+  The routing half works today (apps select a `L3O …` sink; per-bus capture
+  feeds the mixer), but the OBS leg has no playback stream yet, so `L3O Stream`
+  captures silence. That remains manual-only until the Stream sink gets its
+  playback stream.
 - **GUI close/reopen without an audible gap** with a running engine on
   reference hardware (by construction the daemon keeps rendering; the manual
   run proves it on real devices).
@@ -119,8 +128,9 @@ Recorded manually for the release matrix (cannot run in headless CI):
   restarts the engine, so the audio drops for the device-open time. The extra
   device streams ring-buffer into the render clock; on raw ALSA `hw:` devices
   their clock is independent, so drift surfaces as counted underruns/overruns
-  rather than being resampled away. Per-bus outputs are _destinations_: apps
-  still cannot target a `L3O Game` device until Phase 3 sinks land.
+  rather than being resampled away. Per-bus outputs are _destinations_ and are
+  independent of the virtual sinks: apps pick a `L3O …` sink as their output,
+  and the daemon captures it.
 
 - Per-effect bypass state is not echoed back in `StatusReport`; the rack
   shows chain structure and applies bypass/reorder optimistically, with

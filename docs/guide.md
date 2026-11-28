@@ -7,9 +7,10 @@ per-subsystem engineering detail see `dsp.md`, `routing.md`, `rt-design.md`,
 `gui.md`, and `phase1-qa.md`.
 
 Status at a glance: M0–M2 code-complete, M4 (Streamer Mode + GUI)
-implemented, M3 (PipeWire per-app routing) partially implemented with its
-lifecycle tests red. Linux is the primary platform; macOS/Windows backends
-are planned (M6/M7).
+implemented, M3 (PipeWire routing) partially implemented: the virtual sinks,
+per-bus monitor capture and per-bus physical outputs work, while automatic
+per-app rules (moving streams between sinks) are still pending. Linux is the
+primary platform; macOS/Windows backends are planned (M6/M7).
 
 ---
 
@@ -105,7 +106,7 @@ Binaries: `target/release/l3o` (CLI), `target/release/l3od` (daemon), and
 | `l3o-io`                | cpal playback, flexaudio capture, conversion/resampling, render graph                |
 | `l3o-engine`            | RT mixer: buses → Monitor/Stream mixes, control queue, ramps                         |
 | `l3o-platform`          | Backend detection (PipeWire presence)                                                |
-| `l3o-pw`                | PipeWire null-sink lifecycle (Phase 3, tests red — not usable yet)                   |
+| `l3o-pw`                | PipeWire virtual sinks, ownership + idempotent lifecycle                             |
 | `l3o-daemon`            | `l3od`: engine process, IPC v2 server, config + presets                              |
 | `l3o-cli`               | `l3o`: diagnostics + daemon control                                                  |
 | `l3o-gui`               | iced client over the daemon socket                                                   |
@@ -255,26 +256,35 @@ later reconnects on its own without reopening the GUI.
 
 ### 5.5 What a real session looks like today
 
-On Linux, `l3od` creates one PipeWire sink per bus at startup, so the sound
+On Linux, `l3od` creates one virtual sink per bus at startup, so the sound
 console lists `L3O Game`, `L3O Chat`, `L3O Media`, `L3O Aux`, `L3O Mic`,
 `L3O System` and `L3O Stream`. Point an application at `L3O Game` and its
-audio arrives on the Game bus (buses 0–3 are captured from their sink; Mic and
-System keep the microphone and the default output's loopback). Check with
-`pw-cli ls Node | grep L3O` or `pactl list short sinks`; `l3od -v` logs
-`bus sinks ready`. Stopping the daemon removes the sinks. `L3O Stream`
-playback and automatic app routing are still pending (see `docs/routing.md`).
+audio arrives on the Game bus. Check with `wpctl status`, `pw-cli ls Node |
+ grep L3O` or `pactl list short sinks`; `l3od -v` logs `bus sinks ready`.
+Stopping the daemon removes the sinks.
 
-Per-app routing into buses (PipeWire null sinks, the OBS leg) is Phase 3 and
-**not usable yet** (`l3o-pw` lifecycle tests are red). Until it lands:
+The sinks are `adapter` nodes over `support.null-audio-sink`, which is what
+gives them monitor ports and a working volume/mute parameter. That matters:
+a bare null-sink node has no monitor ports, so the per-bus capture has nothing
+to read, and it reads as 0 % in the mixer. If the `adapter` factory is missing
+(PipeWire started without `libpipewire-module-adapter`) the daemon logs a
+debug line and falls back to a bare node — sinks appear but stay silent.
 
-1. Start `l3od`, then `l3o daemon start`.
-2. Talk into the mic → `l3o daemon status` shows bus 4 `peak`/`rms` moving,
-   and you hear it on the monitor device.
-3. Play audio from any app → bus 5 (System) moves; the monitor mix contains
-   it (system capture comes from flexaudio's system loopback).
+What a working session looks like:
+
+1. Open the GUI; it starts `l3od` and the engine. (Or start `l3od`, then
+   `l3o daemon start`.)
+2. Point a player at `L3O Game` → `l3o daemon status` shows bus 0
+   `peak`/`rms` moving, and you hear it on the monitor device.
+3. Talk into the mic → bus 4 moves. Play anything to the default output →
+   bus 5 (System) moves.
 4. Shape the mic with its built-in chain; adjust gains/sends/masters live —
    every change ramps click-free.
 5. Close the GUI whenever — audio keeps running.
+
+Still pending: the `L3O Stream` playback leg (OBS captures silence) and
+automatic per-app rules — today you pick the sink in each app's own UI. See
+`docs/routing.md`.
 
 The full hardware smoke/soak checklists (including failure injection and the
 8-hour soak) are in `phase1-qa.md`.
@@ -331,23 +341,29 @@ update README/master status, run `cargo xtask check` and
 
 ## 8. Troubleshooting
 
-| Symptom                                             | Cause / fix                                                                                    |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `No output device`, empty device list               | Outside a graphical session (SSH/CI/container). The CLI needs a reachable audio server.        |
-| ALSA `Unknown PCM pulse/jack/oss`                   | Harmless enumeration noise; PipeWire devices are unaffected.                                   |
-| `platform backend: unsupported`                     | No PipeWire socket at `$XDG_RUNTIME_DIR/pipewire-0`. Start PipeWire in the session.            |
-| `--device` selection fails                          | Names must match `l3o devices` exactly; first match wins on duplicates.                        |
-| `links = "alsa"` conflict                           | A second cpal version crept in. `cargo tree -i alsa-sys`; pin cpal back to 0.16.               |
-| `nix develop`: flake.nix untracked                  | `git add flake.nix` (or `-N`); flakes only see Git-known files.                                |
-| Tone plays but nothing is heard                     | Check default sink, volume, and whether the stream was routed to a null sink/inactive profile. |
-| Linker `cannot find -lgcc_s` (bare shells on NixOS) | Build through `nix develop`; the bare shell lacks the linker environment.                      |
+| Symptom                                             | Cause / fix                                                                                                                                                                                                                  |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `No output device`, empty device list               | Outside a graphical session (SSH/CI/container). The CLI needs a reachable audio server.                                                                                                                                      |
+| ALSA `Unknown PCM pulse/jack/oss`                   | Harmless enumeration noise; PipeWire devices are unaffected.                                                                                                                                                                 |
+| `platform backend: unsupported`                     | No PipeWire socket at `$XDG_RUNTIME_DIR/pipewire-0`. Start PipeWire in the session.                                                                                                                                          |
+| `--device` selection fails                          | Names must match `l3o devices` exactly; first match wins on duplicates.                                                                                                                                                      |
+| `links = "alsa"` conflict                           | A second cpal version crept in. `cargo tree -i alsa-sys`; pin cpal back to 0.16.                                                                                                                                             |
+| `nix develop`: flake.nix untracked                  | `git add flake.nix` (or `-N`); flakes only see Git-known files.                                                                                                                                                              |
+| Tone plays but nothing is heard                     | Check default sink, volume, and whether the stream was routed to a null sink/inactive profile.                                                                                                                               |
+| `L3O …` sinks missing from the mixer                | `l3od` is not running, or it fell back to bare nodes: check `l3od -v` for `no adapter factory` and start PipeWire with `libpipewire-module-adapter`.                                                                         |
+| Sinks listed but every bus meter stays at 0         | The bus capture is not running. `cargo run -p l3o-io --example capture_probe -- "L3O Game" 3` must print `chunks>0`.                                                                                                         |
+| GUI says the daemon is not running                  | Build it: `cargo build -p l3o-daemon --bins`; the GUI looks for `l3od` next to itself, in its parent directories or on `PATH` (override with `L3O_DAEMON`). A wedged own-daemon holding the socket is stopped automatically. |
+| Linker `cannot find -lgcc_s` (bare shells on NixOS) | Build through `nix develop`; the bare shell lacks the linker environment.                                                                                                                                                    |
 
 ---
 
 ## 9. Current limitations
 
-- Virtual sinks and per-app routing (Phase 3, `l3o-pw`) are not usable;
-  the Stream mix is therefore not yet delivered to OBS.
+- The `L3O Stream` leg has a sink but no playback stream yet, so OBS
+  captures silence; automatic per-app routing rules are designed but not
+  wired (select the sink in each app instead).
+- `L3O Mic` / `L3O System` sinks exist for parity but do not feed buses 4–5:
+  those keep the physical microphone and the default output's loopback.
 - Denoise reports a controlled `unavailable` fallback (RNNoise backend is
   offline-only); the mic chain runs without denoise.
 - No tray icon or global hotkey registration; only in-app shortcuts work.

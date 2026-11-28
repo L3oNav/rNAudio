@@ -63,16 +63,32 @@ pub enum DaemonStart {
 /// engine, so it must outlive this window (closing the GUI keeps audio
 /// running, and the next launch reuses the same daemon).
 pub fn ensure_daemon() -> DaemonStart {
-    if Client::connect().is_ok() {
-        tracing::debug!("a daemon already answers on the control socket");
+    if daemon_answers() {
+        tracing::debug!("a daemon answers on the control socket");
         return DaemonStart::AlreadyRunning;
     }
+
+    // A connectable socket is not a working daemon: a wedged process can
+    // accept and never answer (or close every connection). Such a process
+    // would block both the spawn below and the new daemon's bind, so stop it
+    // first. Only our own daemon binary is ever touched.
+    stop_unresponsive_daemon();
 
     let bin = daemon_binary();
     tracing::info!(daemon = %bin.display(), "no daemon answering; starting one");
 
     let mut command = Command::new(&bin);
     command.stdin(Stdio::null());
+    // Own process group: Ctrl-C in the launching terminal reaches the GUI's
+    // group, and closing the terminal sends SIGHUP to it. The daemon owns the
+    // audio engine, so it must outlive both. stderr stays inherited on purpose
+    // (the user asked for its logs); Rust ignores SIGPIPE, so a closed
+    // terminal only makes later log writes fail silently.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     // The daemon is the interesting half of a debug session: give it the same
     // verbosity unless the user already picked a filter explicitly.
     if verbose() && std::env::var_os("RUST_LOG").is_none() {
@@ -95,13 +111,18 @@ pub fn ensure_daemon() -> DaemonStart {
         }
         Err(err) => {
             tracing::error!(daemon = %bin.display(), %err, "cannot start the daemon");
-            return DaemonStart::Failed(format!("cannot start {}: {err}", bin.display()));
+            let hint = if err.kind() == std::io::ErrorKind::NotFound {
+                " (build it with `cargo build -p l3o-daemon --bins` or point L3O_DAEMON at it)"
+            } else {
+                ""
+            };
+            return DaemonStart::Failed(format!("cannot start {}: {err}{hint}", bin.display()));
         }
     }
 
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     while Instant::now() < deadline {
-        if Client::connect().is_ok() {
+        if daemon_answers() {
             tracing::info!("daemon is up");
             return DaemonStart::Started;
         }
@@ -116,17 +137,125 @@ pub fn ensure_daemon() -> DaemonStart {
     ))
 }
 
-/// Where the daemon binary lives: `$L3O_DAEMON`, then the sibling of this
-/// executable (cargo run and installed layouts keep both binaries in the same
-/// directory), then `l3od` from `PATH`.
+/// True when `l3od` answers a `Status` request.
+///
+/// A bare `connect()` is not a health check: a wedged process accepts the
+/// connection and never replies. The one-shot request has a read timeout, so
+/// this cannot hang the UI thread.
+fn daemon_answers() -> bool {
+    let frame = l3o_daemon::ipc::RequestFrame {
+        version: l3o_daemon::ipc::PROTOCOL_VERSION,
+        seq: 1,
+        request: Request::Status,
+    };
+    match server::request(&server::socket_path(), &frame) {
+        Ok(response) => response.ok && response.status.is_some(),
+        Err(err) => {
+            tracing::debug!(%err, "daemon probe failed");
+            false
+        }
+    }
+}
+
+/// Stops a process that owns the control socket without answering.
+///
+/// Linux-only and deliberately conservative: the pid is resolved through the
+/// socket inode, and it is only signalled when `/proc/<pid>/exe` is our own
+/// `l3od` binary. Foreign process, no `/proc`, or a path nobody listens on:
+/// nothing happens.
+#[cfg(target_os = "linux")]
+fn stop_unresponsive_daemon() {
+    let path = server::socket_path();
+    if std::os::unix::net::UnixStream::connect(&path).is_err() {
+        return;
+    }
+    let Some(pid) = socket_owner_pid(&path) else {
+        tracing::warn!(socket = %path.display(), "the socket is held by an unidentifiable process");
+        return;
+    };
+    let expected = daemon_binary();
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let ours = exe
+        .as_ref()
+        .is_some_and(|exe| exe == &expected || exe.file_name() == expected.file_name());
+    if !ours {
+        tracing::warn!(
+            pid,
+            ?exe,
+            "the socket owner is not our daemon; leaving it alone"
+        );
+        return;
+    }
+
+    tracing::warn!(pid, "the daemon does not answer; stopping it");
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    for _ in 0..40 {
+        if std::os::unix::net::UnixStream::connect(&path).is_err() {
+            return;
+        }
+        std::thread::sleep(DAEMON_START_POLL);
+    }
+    tracing::warn!(pid, "the daemon ignored SIGTERM; killing it");
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    std::thread::sleep(DAEMON_START_POLL);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_unresponsive_daemon() {}
+
+/// Linux: the pid holding the listening socket at `path`, via `/proc/net/unix`
+/// and the per-process fd tables.
+#[cfg(target_os = "linux")]
+fn socket_owner_pid(path: &std::path::Path) -> Option<u32> {
+    let target = path.to_string_lossy();
+    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    let inode = table.lines().find_map(|line| {
+        // Num RefCount Protocol Flags Type St Inode Path
+        let mut fields = line.split_whitespace();
+        for _ in 0..6 {
+            fields.next()?;
+        }
+        let inode = fields.next()?;
+        let sock_path = fields.next()?;
+        (sock_path == target).then(|| inode.to_string())
+    })?;
+    let needle = format!("socket:[{inode}]");
+
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|link| link.to_string_lossy() == needle) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Where the daemon binary lives: `$L3O_DAEMON`, then next to this executable
+/// or one of its two parent directories (cargo run keeps both binaries in
+/// `target/<profile>/`, while examples live one level deeper), then `l3od`
+/// from `PATH`.
 fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("L3O_DAEMON") {
         return PathBuf::from(path);
     }
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name(format!("l3od{}", std::env::consts::EXE_SUFFIX));
-        if sibling.is_file() {
-            return sibling;
+        let name = format!("l3od{}", std::env::consts::EXE_SUFFIX);
+        for dir in exe.ancestors().skip(1).take(3) {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
     PathBuf::from("l3od")
@@ -281,4 +410,21 @@ fn connect_and_stream(events: &event_mpsc::UnboundedSender<Event>) -> Result<(),
 fn fetch_status(client: &mut Client) -> Result<StatusReport, ClientError> {
     let response = client.request(Request::Status)?;
     response.status.ok_or(ClientError::Malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn socket_owner_pid_finds_the_listener() {
+        let dir = std::env::temp_dir().join(format!("l3o-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+
+        assert_eq!(super::socket_owner_pid(&path), Some(std::process::id()));
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

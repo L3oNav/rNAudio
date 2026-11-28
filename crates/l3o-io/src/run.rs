@@ -152,38 +152,65 @@ pub fn start(
         .map_err(|err| IoError::UnsupportedFormat(err.to_string()))?;
     graph.set_direct_outputs(direct_routing, direct_feeds);
     let engine_latency_ms = graph.engine_latency_ms();
-    let (stats, source_telemetry) = graph.telemetry_handles();
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut pollers = Vec::new();
 
-    let open = |device_id: Option<String>, kind: flexaudio::SourceKind| {
+    let open = |device_id: Option<String>, kind: flexaudio::SourceKind, exclude_self: bool| {
         flexaudio::open(flexaudio::StreamConfig {
             device_id,
             kind,
-            exclude_self: true, // never capture our own monitor output
+            exclude_self,
             ..Default::default()
         })
     };
 
     // Default layout: bus 4 "Mic", bus 5 "System".
-    if let Ok(stream) = open(mic_device, flexaudio::SourceKind::Mic) {
-        pollers.push(attach_polled_source(&mut graph, stream, BusId(4), &stop)?);
+    //
+    // `exclude_self` must stay on for these two: the system loopback captures
+    // the default sink monitor, which carries our own output. On Linux it also
+    // switches flexaudio to its fan-in path, which deliberately ignores
+    // `device_id`.
+    if let Ok(stream) = open(mic_device, flexaudio::SourceKind::Mic, true) {
+        match attach_polled_source(stream, &mut graph, BusId(4), &stop) {
+            Ok(handle) => pollers.push(handle),
+            Err(err) => tracing::warn!(%err, bus = 4, "cannot capture the microphone"),
+        }
     }
-    if let Ok(stream) = open(system_device, flexaudio::SourceKind::SystemLoopback) {
-        pollers.push(attach_polled_source(&mut graph, stream, BusId(5), &stop)?);
+    if let Ok(stream) = open(system_device, flexaudio::SourceKind::SystemLoopback, true) {
+        match attach_polled_source(stream, &mut graph, BusId(5), &stop) {
+            Ok(handle) => pollers.push(handle),
+            Err(err) => tracing::warn!(%err, bus = 5, "cannot capture the system output"),
+        }
     }
     // Buses whose audio arrives through an L3O sink: capture that sink's
     // monitor. One source per bus, so the daemon only lists buses that have
     // no other capture (Game/Chat/Media/Aux).
+    //
+    // `exclude_self` must be *off* here: with an exclusion set flexaudio takes
+    // the fan-in path and ignores `device_id`, so every bus would receive the
+    // same "all apps except us" mix instead of its own sink monitor.
     for (bus, sink) in sink_captures {
-        match open(Some(sink.clone()), flexaudio::SourceKind::SystemLoopback) {
-            Ok(stream) => pollers.push(attach_polled_source(&mut graph, stream, bus, &stop)?),
+        match open(
+            Some(sink.clone()),
+            flexaudio::SourceKind::SystemLoopback,
+            false,
+        ) {
+            Ok(stream) => match attach_polled_source(stream, &mut graph, bus, &stop) {
+                Ok(handle) => pollers.push(handle),
+                Err(err) => {
+                    tracing::warn!(%err, bus = bus.0, sink = %sink, "cannot start the bus sink capture");
+                }
+            },
             Err(err) => {
                 tracing::warn!(%err, bus = bus.0, sink = %sink, "cannot capture the bus sink");
             }
         }
     }
+
+    // Only now are all sources attached: the telemetry handles must include
+    // them, or the daemon reports no per-bus meters at all.
+    let (stats, source_telemetry) = graph.telemetry_handles();
 
     let output = build_output_stream(&device, &stream_config, sample_format, graph)?;
     output.play()?;
@@ -204,11 +231,17 @@ pub fn start(
 }
 
 fn attach_polled_source(
+    mut stream: flexaudio::Stream,
     graph: &mut RenderGraph,
-    stream: flexaudio::Stream,
     bus: BusId,
     stop: &Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, IoError> {
+    // `flexaudio::open` only negotiates the source; capture starts with
+    // `start()`. Without this call `poll_capture` stays empty forever and
+    // every bus reads as stalled.
+    stream
+        .start()
+        .map_err(|err| IoError::UnsupportedFormat(format!("cannot start the capture: {err}")))?;
     // Denoise is a source-level stage; the Noop fallback reports
     // "unavailable" until a realtime denoiser lands (see
     // l3o_dsp::denoise).
@@ -219,7 +252,7 @@ fn attach_polled_source(
     Ok(std::thread::spawn(move || {
         let mut stream = stream;
         while !stop.load(Ordering::Relaxed) {
-            match stream.poll_capture() {
+            match stream.poll_chunk() {
                 Some(chunk) if chunk.frames > 0 => {
                     let channels = (chunk.data.len() / chunk.frames).max(1);
                     if producer

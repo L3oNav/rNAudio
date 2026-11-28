@@ -9,25 +9,39 @@ coexistence.
 
 - **Done**: `l3od` creates the seven owned sinks at startup (`L3O Game`,
   `L3O Chat`, `L3O Media`, `L3O Aux`, `L3O Mic`, `L3O System`, `L3O Stream`),
-  so applications can select them as their output device. Buses 0–3 capture
-  their sink's monitor through flexaudio, so audio routed into `L3O Game`,
+  so applications can select them as their output device. Each sink is created
+  through PipeWire's `adapter` factory wrapping `support.null-audio-sink`:
+  that is what gives the node its monitor ports and a working volume/mute
+  parameter, i.e. what makes it a real sink in desktop mixers (a bare
+  `spa-node-factory` node has no monitor ports and reads as 0 %). Buses 0–3
+  capture their sink's monitor through flexaudio (`stream.capture.sink`,
+  `target.object=<sink node.name>`), so audio routed into `L3O Game`,
   `L3O Chat`, `L3O Media` or `L3O Aux` arrives on that engine bus. Sinks are
   not lingered: stopping `l3od` removes them.
+- **Invariant**: the per-bus capture must not exclude this process from its
+  source (`exclude_self = false`). On Linux that flag switches flexaudio to
+  its fan-in path, which deliberately ignores `target.object`, so every bus
+  would receive the same "all apps except us" mix instead of its own sink
+  monitor. Only the microphone and the `System` bus (which captures the
+  default output and would otherwise feed our own playback back) use it.
 - **Pending**: the `L3O Stream` sink has no playback stream yet (OBS captures
   silence), application rules / manual moves (§ _Routing precedence_) are
   designed but not wired, and the `L3O Mic` / `L3O System` sinks are created
   for parity but do not feed buses 4–5 — those keep the physical microphone
   and the default output's loopback, which is what prevents `L3O System` from
-  swallowing every unrouted app.
+  swallowing every unrouted app. Consequence worth knowing: because `System`
+  captures every application stream that is not the daemon's own, an app that
+  _is_ routed into `L3O Game` is heard on both bus 0 and bus 5. Excluding just
+  the routed streams needs the app-rules work below.
 
 ## Topology
 
-`l3od` owns seven PipeWire null sinks: one per bus (`L3O Game`, `L3O Chat`,
-`L3O Media`, `L3O Aux`, `L3O Mic`, `L3O System`) plus the separate
-`L3O Stream` sink that OBS captures. Application playback streams are routed
-**into** the bus sinks; the daemon captures each sink's monitor feed into the
-engine bus of the same id. The engine's master Stream mix is played back into
-the `L3O Stream` sink.
+`l3od` owns seven PipeWire virtual sinks (adapter nodes over a null audio
+sink): one per bus (`L3O Game`, `L3O Chat`, `L3O Media`, `L3O Aux`,
+`L3O Mic`, `L3O System`) plus the separate `L3O Stream` sink that OBS
+captures. Application playback streams are routed **into** the bus sinks; the
+daemon captures each sink's monitor feed into the engine bus of the same id.
+The engine's master Stream mix is played back into the `L3O Stream` sink.
 
 ```
 app ─► L3O Game sink ─► monitor ─► engine bus "Game" ─┬─► Monitor ─► headphones

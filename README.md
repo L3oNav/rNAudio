@@ -56,10 +56,10 @@ Accessibility scope, E2E coverage, and known limitations are documented in
 `docs/gui.md`. Tray integration and global hotkey registration are still
 pending.
 
-Not implemented yet: virtual sinks and per-app routing (PipeWire crate is
-present but its lifecycle tests are red — see the Phase 3 notes in
-`docs/routing.md`), packaging, macOS/Windows backends. Real-hardware smoke
-and soak runs are tracked in `docs/phase1-qa.md`. See [Roadmap](#roadmap).
+Not implemented yet: automatic per-app routing rules (apps already select a
+bus sink from their own UI), the `L3O Stream` playback leg, packaging, and the
+macOS/Windows backends. Real-hardware smoke and soak runs are tracked in
+`docs/phase1-qa.md`. See [Roadmap](#roadmap).
 
 ---
 
@@ -143,6 +143,35 @@ cargo build --workspace
 ---
 
 ## Running
+
+### Quick start
+
+The GUI starts `l3od` (and, when it was the one that spawned it, the engine)
+by itself, so there is no separate "start the daemon" step. Build both
+binaries first — `cargo run -p l3o-gui` does not build the daemon:
+
+```sh
+cargo build -p l3o-gui -p l3o-daemon --bins
+./target/debug/l3o-gui -v
+```
+
+The daemon creates the seven virtual sinks on startup, so `L3O Game`,
+`L3O Chat`, `L3O Media`, `L3O Aux`, `L3O Mic`, `L3O System` and `L3O Stream`
+show up in the desktop sound settings and can be picked per application.
+
+### Verifying the pipeline
+
+```sh
+# one-off probe: spawns the daemon if needed and checks it answers
+cargo run -p l3o-gui --example daemon_check
+
+# per-bus meters while the engine runs
+./target/debug/l3o daemon status
+#   bus 0  peak 0.088  rms 0.059 ...   <- audio playing into "L3O Game"
+
+# isolate one source without the whole app
+cargo run -p l3o-io --example capture_probe -- "L3O Game" 3
+```
 
 ### Logs
 
@@ -277,7 +306,7 @@ crates/
   l3o-io/                  # cpal playback, flexaudio capture, render graph
   l3o-engine/              # buses -> Monitor/Stream mix routing, controls
   l3o-platform/            # backend detection
-  l3o-pw/                  # PipeWire sink lifecycle (Phase 3, tests red)
+  l3o-pw/                  # PipeWire virtual sinks + ownership lifecycle
   l3o-daemon/              # l3od: engine process, IPC v2, config, presets
   l3o-cli/                 # l3o (CLI and smoke tests)
   l3o-gui/                 # l3o-gui: iced client over the daemon socket
@@ -445,16 +474,16 @@ null sink or an inactive profile.
 
 ## Roadmap
 
-| Phase | Scope                                                           | Status                                         |
-| ----- | --------------------------------------------------------------- | ---------------------------------------------- |
-| M0    | Workspace, dev shell, device/process discovery, test tone       | **Done**                                       |
-| M1    | Real-time engine: capture → mix → output, rings, drift, hotplug | **Code done** — hardware QA pending            |
-| M2    | DSP v1: EQ, compressor, gate, limiter, mic chain                | **Code done** — reference-tolerance QA pending |
-| M3    | Linux routing: null sinks per bus, app rules, `L3O Stream`      | Planned                                        |
-| M4    | Streamer Mode UI: sends, mutes, presets, shortcuts              | Planned                                        |
-| M5    | Daemon/IPC, packaging, NixOS module, Linux release              | Planned                                        |
-| M6    | macOS: process taps, CoreAudio, notarization                    | Planned                                        |
-| M7    | Windows: process loopback, routing, driver decision             | Planned                                        |
+| Phase | Scope                                                           | Status                                                    |
+| ----- | --------------------------------------------------------------- | --------------------------------------------------------- |
+| M0    | Workspace, dev shell, device/process discovery, test tone       | **Done**                                                  |
+| M1    | Real-time engine: capture → mix → output, rings, drift, hotplug | **Code done** — hardware QA pending                       |
+| M2    | DSP v1: EQ, compressor, gate, limiter, mic chain                | **Code done** — reference-tolerance QA pending            |
+| M3    | Linux routing: virtual sinks per bus, per-bus capture/outputs   | **Code done** — app rules + `L3O Stream` playback pending |
+| M4    | Streamer Mode UI: sends, mutes, presets, shortcuts              | **Code done**                                             |
+| M5    | Daemon/IPC, packaging, NixOS module, Linux release              | Planned                                                   |
+| M6    | macOS: process taps, CoreAudio, notarization                    | Planned                                                   |
+| M7    | Windows: process loopback, routing, driver decision             | Planned                                                   |
 
 ---
 
