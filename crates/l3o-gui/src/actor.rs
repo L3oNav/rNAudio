@@ -178,10 +178,7 @@ fn request_worker(rx: mpsc::Receiver<Request>, events: event_mpsc::UnboundedSend
                             let _ = events.unbounded_send(Event::ConfigLoaded(config));
                         }
                         Some(ResultBody::OutputDevices { devices }) => {
-                            tracing::debug!(
-                                count = devices.len(),
-                                "output devices received"
-                            );
+                            tracing::debug!(count = devices.len(), "output devices received");
                             let _ = events.unbounded_send(Event::OutputDevices(devices));
                         }
                         None => {}
@@ -251,7 +248,10 @@ fn connect_and_stream(events: &event_mpsc::UnboundedSender<Event>) -> Result<(),
         tracing::warn!(error = ?response.error, "the daemon refused the subscription");
         return Err(ClientError::Malformed);
     }
-    tracing::debug!(rate_hz = METER_RATE_HZ, "subscribed to meter and status pushes");
+    tracing::debug!(
+        rate_hz = METER_RATE_HZ,
+        "subscribed to meter and status pushes"
+    );
 
     loop {
         match client.next_frame() {

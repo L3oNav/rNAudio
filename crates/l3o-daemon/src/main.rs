@@ -13,8 +13,7 @@ use l3o_daemon::server;
 
 /// `--verbose` / `-v`: debug for the daemon's own crates, `warn` for the rest
 /// so a debug run is readable.
-const VERBOSE_FILTER: &str =
-    "l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
+const VERBOSE_FILTER: &str = "l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
 
 fn verbose() -> bool {
     std::env::args()
