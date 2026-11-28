@@ -26,6 +26,7 @@ use l3o_core::{Bus, EffectSpec, Master, MixId, Send};
 use l3o_daemon::config::{Config, ConfigPatch, Theme as ConfigTheme};
 use l3o_daemon::ipc::{EngineState, Request, StatusReport};
 
+use crate::actor::DaemonStart;
 use crate::i18n::{self, keys};
 use crate::model::{ConnState, Event, GuiModel, Tab, shortcut_for};
 
@@ -214,7 +215,8 @@ pub enum Message {
     LanguageSelected(String),
     ThemeSelected(ConfigTheme),
     BlockFramesSelected(u32),
-    OutputDeviceChanged(String),
+    /// A device name from the dropdown; empty means the system default.
+    OutputDeviceSelected(String),
     PanicShortcutChanged(String),
     HearStreamShortcutChanged(String),
     ApplyConfig,
@@ -229,6 +231,9 @@ pub struct L3oApp {
     drag: HashMap<ControlKey, f32>,
     /// Last time each control sent a request, for [`GAIN_THROTTLE`].
     last_sent: HashMap<ControlKey, Instant>,
+    /// Set when this launch started the daemon: the first connection then
+    /// also starts the engine, so opening the app yields a working mixer.
+    autostart_engine: bool,
     settings: Option<SettingsDraft>,
 }
 
@@ -240,13 +245,26 @@ impl Default for L3oApp {
 
 impl L3oApp {
     pub fn new() -> Self {
+        // Opening the app brings the pipeline up: if no daemon answers on the
+        // socket, start one; if we started it, also start the engine, so the
+        // window is functional instead of a mixer attached to silence.
+        let start = crate::actor::ensure_daemon();
+        let autostart_engine = matches!(start, DaemonStart::Started);
         let actor = crate::actor::spawn();
+
+        let mut model = GuiModel::default();
+        if let DaemonStart::Failed(error) = &start {
+            tracing::error!("daemon unavailable: {error}");
+            model.banner = Some(error.clone());
+        }
+
         Self {
-            model: GuiModel::default(),
+            model,
             requests: actor.requests,
             events: SharedEvents(Arc::new(Mutex::new(Some(actor.events)))),
             drag: HashMap::new(),
             last_sent: HashMap::new(),
+            autostart_engine,
             settings: None,
         }
     }
@@ -262,16 +280,27 @@ impl L3oApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Event(event) => {
-                if matches!(&event, Event::Connected(_)) {
+                let connected = matches!(&event, Event::Connected(_));
+                if connected {
                     // The daemon only answers these on request, and both the
                     // Settings and Presets views are empty without them.
                     self.send(Request::GetConfig);
                     self.send(Request::ListPresets);
+                    self.send(Request::ListOutputDevices);
                 }
                 if let Event::ConfigLoaded(config) = &event {
                     self.settings = Some(SettingsDraft::from(config));
                 }
                 self.model.apply(event);
+                // Only the connection that follows our own daemon launch
+                // starts the engine: an already-running daemon keeps the state
+                // its user chose, including a deliberate stop.
+                if connected && self.autostart_engine {
+                    self.autostart_engine = false;
+                    if !matches!(self.model.engine(), Some(EngineState::Running)) {
+                        self.send(Request::EngineStart);
+                    }
+                }
             }
             Message::KeyPressed(event) => self.handle_key(event),
             Message::ToggleEngine => {
@@ -410,7 +439,7 @@ impl L3oApp {
                     draft.block_frames = block_frames;
                 }
             }
-            Message::OutputDeviceChanged(device) => {
+            Message::OutputDeviceSelected(device) => {
                 if let Some(draft) = &mut self.settings {
                     draft.output_device = device;
                 }
@@ -456,7 +485,14 @@ impl L3oApp {
         if let Some(shortcut) = shortcut_for(character.as_str(), modifiers.control())
             && let Some(request) = self.model.apply_shortcut(shortcut)
         {
-            self.send(request);
+            // Same rule as the buttons: a request with no daemon to receive
+            // it must say so instead of vanishing.
+            if self.model.connected() {
+                self.send(request);
+            } else {
+                let message = self.t(keys::CONN_UNAVAILABLE).to_string();
+                self.model.banner = Some(message);
+            }
         }
     }
 
@@ -600,22 +636,39 @@ impl L3oApp {
             button::secondary
         };
 
-        let panic_button = if self.model.panicked() {
+        // Every one of these is a request to the daemon, so they are dead
+        // controls while it is unreachable. iced draws a disabled button for
+        // widgets without `on_press`, which is the honest state.
+        let connected = self.model.connected();
+
+        let mut engine_button = button(engine_label);
+        if connected {
+            engine_button = engine_button.on_press(Message::ToggleEngine);
+        }
+
+        let mut hear_button = button(self.t(keys::ACTION_HEAR_STREAM)).style(hear_style);
+        if connected {
+            hear_button = hear_button.on_press(Message::ToggleHearStream);
+        }
+
+        let mut panic_button = if self.model.panicked() {
             button(text(self.t(keys::ACTION_PANIC_CLEAR)).font(bold()))
-                .on_press(Message::PanicClear)
         } else {
-            button(text(self.t(keys::ACTION_PANIC)).font(bold()))
-                .style(button::danger)
-                .on_press(Message::Panic)
+            button(text(self.t(keys::ACTION_PANIC)).font(bold())).style(button::danger)
         };
+        if connected {
+            panic_button = panic_button.on_press(if self.model.panicked() {
+                Message::PanicClear
+            } else {
+                Message::Panic
+            });
+        }
 
         let mut bar = row![
             text("●").color(dot),
             text(label),
-            button(engine_label).on_press(Message::ToggleEngine),
-            button(self.t(keys::ACTION_HEAR_STREAM))
-                .style(hear_style)
-                .on_press(Message::ToggleHearStream),
+            engine_button,
+            hear_button,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -670,12 +723,27 @@ impl L3oApp {
 
     fn body(&self) -> Element<'_, Message> {
         if !self.model.connected() {
-            return container(text(self.t(keys::CONN_UNAVAILABLE)).size(24))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into();
+            // "Connecting" is not the same as "not running": the placeholder
+            // used to claim the daemon was down during the very first frame.
+            let message = match self.model.conn {
+                ConnState::Connecting | ConnState::Connected => self.t(keys::CONN_CONNECTING),
+                ConnState::Reconnecting { .. } | ConnState::Unavailable => {
+                    self.t(keys::CONN_UNAVAILABLE)
+                }
+            };
+            return container(
+                column![
+                    text(message).size(24),
+                    text(self.t(keys::CONN_HINT)).size(13),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
         }
         match self.model.tab {
             Tab::Mixer => scrollable(self.mixer_view())
@@ -978,6 +1046,29 @@ impl L3oApp {
             .find(|choice| choice.0 == draft.block_frames)
             .cloned();
 
+        // Real devices as last enumerated by the daemon (cpal names, the same
+        // strings the engine passes to `start_device_run`).
+        let mut device_options = vec![Choice(
+            String::new(),
+            self.t(keys::SETTINGS_OUTPUT_DEFAULT).to_string(),
+        )];
+        device_options.extend(self.model.output_devices.iter().map(|device| {
+            let label = if device.is_default {
+                format!(
+                    "{} ({})",
+                    device.name,
+                    self.t(keys::SETTINGS_OUTPUT_DEFAULT_MARK)
+                )
+            } else {
+                device.name.clone()
+            };
+            Choice(device.name.clone(), label)
+        }));
+        let selected_device = device_options
+            .iter()
+            .find(|choice| choice.0 == draft.output_device)
+            .cloned();
+
         let changed = draft.patch(config) != ConfigPatch::default();
         let mut apply = button(self.t(keys::COMMON_APPLY));
         if changed {
@@ -1017,11 +1108,13 @@ impl L3oApp {
             text(self.t(keys::SETTINGS_BLOCK_NEXT_START)).size(11),
             row![
                 text(self.t(keys::SETTINGS_OUTPUT_DEVICE)),
-                text_input(self.t(keys::SETTINGS_OUTPUT_DEFAULT), &draft.output_device)
-                    .on_input(Message::OutputDeviceChanged),
+                pick_list(device_options, selected_device, |choice: Choice<String>| {
+                    Message::OutputDeviceSelected(choice.0)
+                }),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            text(self.t(keys::SETTINGS_OUTPUT_ON_START)).size(11),
             row![
                 text(self.t(keys::SETTINGS_SHORTCUT_PANIC)),
                 text_input("", &draft.panic_shortcut).on_input(Message::PanicShortcutChanged),

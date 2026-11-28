@@ -75,6 +75,8 @@ pub enum Request {
     },
     ListPresets,
     GetConfig,
+    /// Physical output devices the daemon can play to, for the settings menu.
+    ListOutputDevices,
     SetConfig {
         patch: ConfigPatch,
     },
@@ -110,8 +112,15 @@ pub enum PushKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResultBody {
-    PresetList { names: Vec<String> },
-    Config { config: crate::config::Config },
+    PresetList {
+        names: Vec<String>,
+    },
+    Config {
+        config: crate::config::Config,
+    },
+    OutputDevices {
+        devices: Vec<l3o_io::OutputDeviceInfo>,
+    },
 }
 
 /// Engine state as reported to clients. Carries no device names or paths.
@@ -372,6 +381,7 @@ mod tests {
             },
             Request::ListPresets,
             Request::GetConfig,
+            Request::ListOutputDevices,
             Request::SetConfig {
                 patch: crate::config::ConfigPatch::default(),
             },
@@ -468,6 +478,30 @@ mod tests {
         let line = write_response(&response).unwrap();
         let parsed: ResponseFrame = serde_json::from_slice(line.trim_ascii()).unwrap();
         assert_eq!(parsed.result, Some(result));
+
+        // Device lists travel in the same envelope (settings menu).
+        let devices = ResultBody::OutputDevices {
+            devices: vec![l3o_io::OutputDeviceInfo {
+                name: "Analog Output - Razer".into(),
+                is_default: true,
+                channels: 2,
+                sample_rate: 48_000,
+                sample_format: "F32".into(),
+                min_buffer_frames: Some(64),
+                max_buffer_frames: Some(4096),
+            }],
+        };
+        let response = ResponseFrame {
+            version: PROTOCOL_VERSION,
+            seq: 2,
+            ok: true,
+            status: Some(StatusReport::bare(EngineState::Stopped)),
+            result: Some(devices.clone()),
+            error: None,
+        };
+        let line = write_response(&response).unwrap();
+        let parsed: ResponseFrame = serde_json::from_slice(line.trim_ascii()).unwrap();
+        assert_eq!(parsed.result, Some(devices));
     }
 
     #[test]

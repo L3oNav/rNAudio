@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
+use serde::{Deserialize, Serialize};
 
 use crate::IoError;
 
 /// One selectable output device.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputDeviceInfo {
     /// Name used to select the device with cpal.
     pub name: String,

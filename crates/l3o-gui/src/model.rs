@@ -36,6 +36,8 @@ pub enum Event {
     Push(PushBody),
     PresetNames(Vec<String>),
     ConfigLoaded(Config),
+    /// Physical output devices reported by the daemon (settings menu).
+    OutputDevices(Vec<l3o_io::OutputDeviceInfo>),
     ConnectionLost,
 }
 
@@ -72,12 +74,19 @@ pub fn shortcut_for(key: &str, ctrl: bool) -> Option<Shortcut> {
     }
 }
 
+/// Failed connection attempts before the UI stops saying "retrying" and
+/// states that the daemon is not running. The worker keeps reconnecting, so a
+/// daemon started later still snaps the UI back to connected.
+pub const MAX_CONNECT_ATTEMPTS: u32 = 3;
+
 #[derive(Debug, Clone)]
 pub struct GuiModel {
     pub conn: ConnState,
     pub status: Option<StatusReport>,
     pub presets: Vec<String>,
     pub config: Option<Config>,
+    /// Output devices the daemon can play to, as last enumerated.
+    pub output_devices: Vec<l3o_io::OutputDeviceInfo>,
     /// The language the model reports with (from config once loaded).
     pub lang: String,
     pub tab: Tab,
@@ -96,6 +105,7 @@ impl Default for GuiModel {
             status: None,
             presets: Vec::new(),
             config: None,
+            output_devices: Vec::new(),
             lang: "en".to_string(),
             tab: Tab::Mixer,
             rack_bus: 4, // Mic carries the MVP chain by default.
@@ -140,14 +150,23 @@ impl GuiModel {
                 self.lang = config.language.clone();
                 self.config = Some(config);
             }
+            Event::OutputDevices(devices) => {
+                self.output_devices = devices;
+            }
             Event::RequestFailed(error) => {
                 self.banner = Some(format!("{} ({:?})", error.message, error.code));
             }
             Event::ConnectionLost => {
                 self.conn = match self.conn {
+                    ConnState::Reconnecting { attempt } if attempt + 1 >= MAX_CONNECT_ATTEMPTS => {
+                        ConnState::Unavailable
+                    }
                     ConnState::Reconnecting { attempt } => ConnState::Reconnecting {
                         attempt: attempt + 1,
                     },
+                    // Stay unavailable across further failed attempts: the
+                    // worker retries in the background either way.
+                    ConnState::Unavailable => ConnState::Unavailable,
                     _ => ConnState::Reconnecting { attempt: 1 },
                 };
             }
@@ -313,6 +332,12 @@ mod tests {
         assert_eq!(model.conn, ConnState::Reconnecting { attempt: 1 });
         model.apply(Event::ConnectionLost);
         assert_eq!(model.conn, ConnState::Reconnecting { attempt: 2 });
+        // After a few failures the honest answer is "not running", not
+        // "retrying" forever.
+        model.apply(Event::ConnectionLost);
+        assert_eq!(model.conn, ConnState::Unavailable);
+        model.apply(Event::ConnectionLost);
+        assert_eq!(model.conn, ConnState::Unavailable);
         // A good status snaps back to connected.
         model.apply(Event::Status(status_with_gain(0, 0.0)));
         assert!(model.connected());
@@ -367,6 +392,24 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(model.language(), "en");
+    }
+
+    #[test]
+    fn output_devices_event_populates_list() {
+        let mut model = GuiModel::default();
+        assert!(model.output_devices.is_empty());
+        model.apply(Event::OutputDevices(vec![l3o_io::OutputDeviceInfo {
+            name: "Analog Output - Razer".into(),
+            is_default: true,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_format: "F32".into(),
+            min_buffer_frames: None,
+            max_buffer_frames: None,
+        }]));
+        assert_eq!(model.output_devices.len(), 1);
+        assert_eq!(model.output_devices[0].name, "Analog Output - Razer");
+        assert!(model.output_devices[0].is_default);
     }
 
     #[test]

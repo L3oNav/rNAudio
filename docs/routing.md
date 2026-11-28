@@ -29,7 +29,7 @@ app ─► L3O Game sink ─► monitor ─► engine bus "Game" ─┬─► Mo
   the daemon's PipeWire connection: the server removes them automatically when
   the daemon exits or crashes. They therefore need no stale-state cleanup.
 - Sinks persist after a daemon crash (factory-created objects). The next
-  daemon instance detects owned nodes from a *different* instance id and
+  daemon instance detects owned nodes from a _different_ instance id and
   replaces them (P3.1 behavior).
 
 ## Routing precedence
@@ -73,7 +73,7 @@ daemon.
 - **PipeWire restart**: the daemon's supervisor detects the dead connection,
   marks PipeWire state unavailable (bus sources stall silently), and
   reconnects with backoff. Reconnection re-ensures the sinks and re-attaches
-  monitors and the Stream playback to the *same* engine queues, so the engine
+  monitors and the Stream playback to the _same_ engine queues, so the engine
   keeps running throughout.
 - **Crash**: no attempt is made to reconstruct arbitrary routing changes made
   outside L3O after a crash; stale owned sinks are replaced by the next
@@ -106,5 +106,13 @@ into the release matrix.
 - Protected or otherwise special audio stacks that a session manager cannot
   move are out of scope; they keep whatever routing the session manager
   gives them.
-- Routing that users change *outside* L3O while the daemon runs is respected
+- Routing that users change _outside_ L3O while the daemon runs is respected
   until the stream restarts or a rule/manual move re-evaluates it.
+- **Per-bus physical outputs are not part of this design.** The engine renders
+  one Monitor mix to the selected physical device and one Stream mix to the
+  `L3O Stream` sink; a bus is not tied to its own sound card. Sending each bus
+  to a different physical device would need one output stream per device with
+  independent clocks (FIFO + resampler per output) or per-bus PipeWire
+  playback streams. Both are post-Phase-3 decisions, not a GUI change: today
+  the per-bus routing controls are the two sends (Monitor/Stream), and the
+  physical output is a single settings choice.

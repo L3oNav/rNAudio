@@ -44,9 +44,13 @@ last-known-good), global panic (sticky, rejects mutating requests until
 cleared), and "hear the stream" engine tap. `l3o-gui` (iced) is a thin client
 over that socket: mixer strips with meters, master sections, effect rack,
 presets, and settings (language EN/ES, theme, block size, devices, hotkey
-bindings), with keyboard shortcuts for the primary workflows. Accessibility
-scope, E2E coverage, and known limitations are documented in `docs/gui.md`.
-Tray integration and global hotkey registration are still pending.
+bindings), with keyboard shortcuts for the primary workflows. Opening the GUI
+brings the rest up with it: if no daemon answers on the socket, it starts
+`l3od`, and when it started the daemon itself it also starts the engine, so
+the app is functional on launch. The daemon is detached, so closing the
+window keeps audio running. Accessibility scope, E2E coverage, and known
+limitations are documented in `docs/gui.md`. Tray integration and global
+hotkey registration are still pending.
 
 Not implemented yet: virtual sinks and per-app routing (PipeWire crate is
 present but its lifecycle tests are red — see the Phase 3 notes in

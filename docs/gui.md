@@ -5,6 +5,28 @@ owns the engine, so closing the GUI window — or the whole GUI process —
 never interrupts audio. This document records what P4.5 promises, how it is
 verified, and where the limits are.
 
+## Process model
+
+Opening the app is enough to have a working mixer:
+
+1. On boot the GUI tries to connect to `$XDG_RUNTIME_DIR/l3o/control.sock`.
+2. If nothing answers, it launches `l3od` and waits up to 3 s for the socket
+   to accept a connection. The binary is `$L3O_DAEMON` if set, otherwise the
+   `l3od` sitting next to the GUI executable (`cargo run` and installed
+   layouts keep both together), otherwise `l3od` from `PATH`.
+3. The first successful connection fetches config and presets. If the GUI was
+   the one that started the daemon, it also sends `EngineStart`; a daemon that
+   was already running keeps whatever engine state its user chose, including a
+   deliberate stop.
+4. If the launch fails (binary missing, daemon cannot bind) the reason is
+   logged and shown in the reconciliation banner instead of being swallowed.
+
+The daemon is spawned detached on purpose: it owns the engine, so it outlives
+this window — close the GUI to free the screen and the audio keeps rendering;
+reopen it and the same daemon is reused. `server::bind` refuses a socket that
+another daemon is already serving, so launching the GUI twice can never end up
+with two engines writing to the same output.
+
 ## Accessibility
 
 Keyboard operability (works today, tested in `crates/l3o-gui/src/model.rs`):

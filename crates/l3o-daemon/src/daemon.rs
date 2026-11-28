@@ -249,6 +249,17 @@ impl Daemon {
                     config: self.config.clone(),
                 }),
             )),
+            Request::ListOutputDevices => Ok((
+                self.status(),
+                Some(ResultBody::OutputDevices {
+                    devices: l3o_io::list_output_devices().map_err(|e| {
+                        err(
+                            ErrorCode::Internal,
+                            format!("cannot list output devices: {e}"),
+                        )
+                    })?,
+                }),
+            )),
             Request::SetConfig { patch } => {
                 self.config
                     .apply_patch(patch)

@@ -3,8 +3,10 @@
 //! backoff. Both deliver [`Event`]s to the UI thread over an async channel
 //! that the iced subscription consumes as a stream.
 
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc as event_mpsc;
 
@@ -25,6 +27,79 @@ pub struct Actor {
 /// How long the push thread waits between reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const METER_RATE_HZ: u32 = 30;
+
+/// How long [`ensure_daemon`] waits for a freshly spawned daemon to answer.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_millis(3000);
+const DAEMON_START_POLL: Duration = Duration::from_millis(50);
+
+/// What [`ensure_daemon`] found or managed to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonStart {
+    /// A daemon was already answering on the control socket.
+    AlreadyRunning,
+    /// This process launched one and it answers now.
+    Started,
+    /// It could not be started; the payload is meant for the user.
+    Failed(String),
+}
+
+/// Makes sure an `l3od` answers on the control socket, launching one when it
+/// does not. The daemon is spawned detached on purpose: it owns the audio
+/// engine, so it must outlive this window (closing the GUI keeps audio
+/// running, and the next launch reuses the same daemon).
+pub fn ensure_daemon() -> DaemonStart {
+    if Client::connect().is_ok() {
+        return DaemonStart::AlreadyRunning;
+    }
+
+    let bin = daemon_binary();
+    tracing::info!(daemon = %bin.display(), "no daemon answering; starting one");
+
+    let mut command = Command::new(&bin);
+    command.stdin(Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            // Reap it so a daemon that dies later does not stay a zombie for
+            // the rest of the GUI's life.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            return DaemonStart::Failed(format!("cannot start {}: {err}", bin.display()));
+        }
+    }
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    while Instant::now() < deadline {
+        if Client::connect().is_ok() {
+            return DaemonStart::Started;
+        }
+        std::thread::sleep(DAEMON_START_POLL);
+    }
+
+    DaemonStart::Failed(format!(
+        "{} did not answer on {}",
+        bin.display(),
+        server::socket_path().display()
+    ))
+}
+
+/// Where the daemon binary lives: `$L3O_DAEMON`, then the sibling of this
+/// executable (cargo run and installed layouts keep both binaries in the same
+/// directory), then `l3od` from `PATH`.
+fn daemon_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("L3O_DAEMON") {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(format!("l3od{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("l3od")
+}
 
 pub fn spawn() -> Actor {
     let (request_tx, request_rx) = mpsc::channel::<Request>();
@@ -65,6 +140,9 @@ fn request_worker(rx: mpsc::Receiver<Request>, events: event_mpsc::UnboundedSend
                         }
                         Some(ResultBody::Config { config }) => {
                             let _ = events.unbounded_send(Event::ConfigLoaded(config));
+                        }
+                        Some(ResultBody::OutputDevices { devices }) => {
+                            let _ = events.unbounded_send(Event::OutputDevices(devices));
                         }
                         None => {}
                     }

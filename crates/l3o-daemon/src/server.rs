@@ -42,6 +42,15 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         }
     }
     if path.exists() {
+        // A live daemon already owns this path: refuse instead of stealing
+        // its socket. Two daemons would each render the engine to the same
+        // output, doubling everything the user hears.
+        if UnixStream::connect(path).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{} is already in use by a running daemon", path.display()),
+            ));
+        }
         std::fs::remove_file(path)?;
     }
     // Restrictive umask so the bound socket is 0600.

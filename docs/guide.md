@@ -153,6 +153,11 @@ cargo run -p l3o-daemon            # or ./target/debug/l3od
 at `$XDG_RUNTIME_DIR/l3o/control.sock` (0600, same-user peers only), loads
 its config/presets, and waits for clients. Leave it running.
 
+If you only use the GUI you can skip this step: `l3o-gui` starts `l3od` by
+itself when nothing answers on the socket (see §5.4). Start the daemon by hand
+when you want to drive it from the CLI, keep it under your own supervision, or
+pass `--block-frames`.
+
 ### 5.2 Control the engine from the CLI
 
 ```sh
@@ -193,6 +198,10 @@ protocol (`l3o_daemon::ipc::Request`) additionally covers:
 - **Config**: `GetConfig`, `SetConfig` patch (devices, block size, theme,
   language, hotkey bindings). `SetConfig` echoes the applied config, so a
   client can refresh its theme/language without a second round trip.
+- **Devices**: `ListOutputDevices` enumerates the physical outputs visible to
+  the daemon (the same cpal names the engine uses), so the settings menu can
+  offer a list instead of a free-text field. The selected `output_device` is
+  read when the engine starts, so a change applies on the next start.
 - **Subscriptions**: `Subscribe` switches a connection to push mode for live
   meters/status (30–60 Hz).
 - **Safety**: `Panic` (sticky global mute that rejects mutating requests
@@ -208,6 +217,11 @@ subcommand (see §7).
 cargo run -p l3o-gui
 ```
 
+Opening the app is enough to have a working mixer: if no daemon answers, the
+GUI launches `l3od` and, when it did, also starts the engine. If a daemon was
+already running it is reused as-is (a deliberate engine stop stays stopped).
+The daemon is detached, so closing the window never cuts audio.
+
 Four tabs, all thin views over daemon state:
 
 - **Mixer** (`1`): per-bus strips with faders, meters, mute, Monitor/Stream
@@ -220,6 +234,13 @@ Four tabs, all thin views over daemon state:
 Shortcuts: `1`–`4` switch tabs, `Ctrl+H` toggles "hear the stream",
 `Ctrl+P` toggles global panic. The daemon stays authoritative: rejected ops
 keep prior state and surface a reconciliation banner.
+
+`l3od` is a separate process: the GUI only talks to it over the socket. If the
+automatic launch fails (binary missing, socket not bindable), the window says
+so after a few failed attempts, shows the reason in the banner, tells you how
+to start it, and disables the engine/panic/hear-stream controls — they would
+have nowhere to go. The background worker keeps retrying, so starting `l3od`
+later reconnects on its own without reopening the GUI.
 
 ### 5.5 What a real session looks like today
 

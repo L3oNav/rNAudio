@@ -10,6 +10,7 @@ pub mod keys {
     pub const CONN_CONNECTING: &str = "conn.connecting";
     pub const CONN_UNAVAILABLE: &str = "conn.unavailable";
     pub const CONN_RETRYING: &str = "conn.retrying";
+    pub const CONN_HINT: &str = "conn.hint";
     pub const TAB_MIXER: &str = "tab.mixer";
     pub const TAB_RACK: &str = "tab.rack";
     pub const TAB_PRESETS: &str = "tab.presets";
@@ -52,6 +53,8 @@ pub mod keys {
     pub const SETTINGS_BLOCK_NEXT_START: &str = "settings.block_next_start";
     pub const SETTINGS_OUTPUT_DEVICE: &str = "settings.output_device";
     pub const SETTINGS_OUTPUT_DEFAULT: &str = "settings.output_default";
+    pub const SETTINGS_OUTPUT_DEFAULT_MARK: &str = "settings.output_default_mark";
+    pub const SETTINGS_OUTPUT_ON_START: &str = "settings.output_on_start";
     pub const SETTINGS_SHORTCUT_PANIC: &str = "settings.shortcut_panic";
     pub const SETTINGS_SHORTCUT_HEAR: &str = "settings.shortcut_hear";
     pub const SETTINGS_SHORTCUT_HINT: &str = "settings.shortcut_hint";
@@ -62,11 +65,12 @@ pub mod keys {
     pub const BANNER_DISMISSED: &str = "banner.dismiss";
 }
 
-pub const ALL_KEYS: [&str; 54] = [
+pub const ALL_KEYS: [&str; 57] = [
     keys::APP_TITLE,
     keys::CONN_CONNECTING,
     keys::CONN_UNAVAILABLE,
     keys::CONN_RETRYING,
+    keys::CONN_HINT,
     keys::TAB_MIXER,
     keys::TAB_RACK,
     keys::TAB_PRESETS,
@@ -109,6 +113,8 @@ pub const ALL_KEYS: [&str; 54] = [
     keys::SETTINGS_BLOCK_NEXT_START,
     keys::SETTINGS_OUTPUT_DEVICE,
     keys::SETTINGS_OUTPUT_DEFAULT,
+    keys::SETTINGS_OUTPUT_DEFAULT_MARK,
+    keys::SETTINGS_OUTPUT_ON_START,
     keys::SETTINGS_SHORTCUT_PANIC,
     keys::SETTINGS_SHORTCUT_HEAR,
     keys::SETTINGS_SHORTCUT_HINT,
@@ -138,6 +144,9 @@ fn en(key: &str) -> Option<&'static str> {
         keys::CONN_CONNECTING => "Connecting to l3od…",
         keys::CONN_UNAVAILABLE => "The L3O daemon is not running.",
         keys::CONN_RETRYING => "Retrying",
+        keys::CONN_HINT => {
+            "Audio lives in l3od. Start it in another terminal: l3od (or cargo run -p l3o-daemon)."
+        }
         keys::TAB_MIXER => "Mixer",
         keys::TAB_RACK => "Rack",
         keys::TAB_PRESETS => "Presets",
@@ -180,6 +189,8 @@ fn en(key: &str) -> Option<&'static str> {
         keys::SETTINGS_BLOCK_NEXT_START => "Applies at the next engine start.",
         keys::SETTINGS_OUTPUT_DEVICE => "Output device",
         keys::SETTINGS_OUTPUT_DEFAULT => "System default",
+        keys::SETTINGS_OUTPUT_DEFAULT_MARK => "default",
+        keys::SETTINGS_OUTPUT_ON_START => "Applies the next time the engine starts.",
         keys::SETTINGS_SHORTCUT_PANIC => "Panic hotkey",
         keys::SETTINGS_SHORTCUT_HEAR => "Hear-stream hotkey",
         keys::SETTINGS_SHORTCUT_HINT => "e.g. Ctrl+F12 — registration arrives with tray support",
@@ -198,6 +209,9 @@ fn es(key: &str) -> Option<&'static str> {
         keys::CONN_CONNECTING => "Conectando con l3od…",
         keys::CONN_UNAVAILABLE => "El demonio L3O no está en ejecución.",
         keys::CONN_RETRYING => "Reintentando",
+        keys::CONN_HINT => {
+            "El audio vive en l3od. Arráncalo en otra terminal: l3od (o cargo run -p l3o-daemon)."
+        }
         keys::TAB_MIXER => "Mezclador",
         keys::TAB_RACK => "Rack",
         keys::TAB_PRESETS => "Presets",
@@ -240,6 +254,8 @@ fn es(key: &str) -> Option<&'static str> {
         keys::SETTINGS_BLOCK_NEXT_START => "Se aplica al siguiente inicio del motor.",
         keys::SETTINGS_OUTPUT_DEVICE => "Dispositivo de salida",
         keys::SETTINGS_OUTPUT_DEFAULT => "Predeterminado del sistema",
+        keys::SETTINGS_OUTPUT_DEFAULT_MARK => "predeterminado",
+        keys::SETTINGS_OUTPUT_ON_START => "Se aplica la próxima vez que arranque el motor.",
         keys::SETTINGS_SHORTCUT_PANIC => "Atajo de pánico",
         keys::SETTINGS_SHORTCUT_HEAR => "Atajo de escuchar stream",
         keys::SETTINGS_SHORTCUT_HINT => {
@@ -279,7 +295,7 @@ mod tests {
             assert!(en(unknown).is_none(), "en leaked {unknown:?}");
             assert!(es(unknown).is_none(), "es leaked {unknown:?}");
         }
-        assert_eq!(ALL_KEYS.len(), 54);
+        assert_eq!(ALL_KEYS.len(), 57);
     }
 
     #[test]
