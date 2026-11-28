@@ -20,7 +20,9 @@ use crate::ipc::{
 pub fn socket_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", std::process::id())));
+        // The uid, not the pid: daemon and clients must resolve the same
+        // path when the desktop session did not export XDG_RUNTIME_DIR.
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
     base.join("l3o")
 }
 

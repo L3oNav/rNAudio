@@ -14,8 +14,8 @@ use futures::stream::{self, BoxStream};
 
 use iced::keyboard::{self, Key};
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, progress_bar, row, rule, slider, text,
-    text_input,
+    Space, button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable,
+    slider, text, text_input,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
 
@@ -29,9 +29,19 @@ use l3o_daemon::ipc::{EngineState, Request, StatusReport};
 use crate::i18n::{self, keys};
 use crate::model::{ConnState, Event, GuiModel, Tab, shortcut_for};
 
-/// Minimum interval between gain requests while a fader is dragged. The
+/// Minimum interval between gain requests while a control is dragged. The
 /// final value is always sent when the gesture ends.
 const GAIN_THROTTLE: Duration = Duration::from_millis(40);
+
+/// Identity of a draggable gain control. Used to keep one live value and one
+/// throttle timestamp per control, so a drag never floods the daemon with a
+/// new socket connection per mouse move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ControlKey {
+    Bus(u32),
+    Send(u32, MixId),
+    Master(MixId),
+}
 
 /// Fader range in dB (the mixer strip's gain span).
 const FADER_MIN_DB: f32 = -60.0;
@@ -162,6 +172,12 @@ pub enum Message {
         normal: f32,
     },
     FaderEnd(u32),
+    /// A slider drag finished: send the last value verbatim.
+    SendReleased {
+        id: u32,
+        mix: MixId,
+    },
+    MasterReleased(MixId),
     BusMuteToggled {
         id: u32,
         muted: bool,
@@ -208,10 +224,11 @@ pub struct L3oApp {
     model: GuiModel,
     requests: mpsc::Sender<Request>,
     events: SharedEvents,
-    last_gain_sent: HashMap<u32, Instant>,
-    /// Live fader values while a drag gesture is in flight, so the fader
-    /// tracks the pointer instead of rubber-banding to the last daemon echo.
-    fader_drag: HashMap<u32, f32>,
+    /// Live gain values while a drag is in flight, so the control tracks the
+    /// pointer instead of rubber-banding to the last daemon echo.
+    drag: HashMap<ControlKey, f32>,
+    /// Last time each control sent a request, for [`GAIN_THROTTLE`].
+    last_sent: HashMap<ControlKey, Instant>,
     settings: Option<SettingsDraft>,
 }
 
@@ -228,8 +245,8 @@ impl L3oApp {
             model: GuiModel::default(),
             requests: actor.requests,
             events: SharedEvents(Arc::new(Mutex::new(Some(actor.events)))),
-            last_gain_sent: HashMap::new(),
-            fader_drag: HashMap::new(),
+            drag: HashMap::new(),
+            last_sent: HashMap::new(),
             settings: None,
         }
     }
@@ -245,6 +262,12 @@ impl L3oApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Event(event) => {
+                if matches!(&event, Event::Connected(_)) {
+                    // The daemon only answers these on request, and both the
+                    // Settings and Presets views are empty without them.
+                    self.send(Request::GetConfig);
+                    self.send(Request::ListPresets);
+                }
                 if let Event::ConfigLoaded(config) = &event {
                     self.settings = Some(SettingsDraft::from(config));
                 }
@@ -268,33 +291,34 @@ impl L3oApp {
             Message::SelectTab(tab) => self.model.tab = tab,
             Message::DismissBanner => self.model.banner = None,
             Message::FaderStart(id) => {
-                self.fader_drag.remove(&id);
+                self.drag.remove(&ControlKey::Bus(id));
             }
             Message::FaderDrag { id, normal } => {
                 let gain_db = normal_to_gain(normal);
-                self.fader_drag.insert(id, gain_db);
-                let due = self
-                    .last_gain_sent
-                    .get(&id)
-                    .is_none_or(|t| t.elapsed() >= GAIN_THROTTLE);
-                if due {
+                if self.note_drag(ControlKey::Bus(id), gain_db) {
                     self.send_bus_gain(id, gain_db);
                 }
             }
             Message::FaderEnd(id) => {
-                if let Some(gain_db) = self.fader_drag.remove(&id) {
+                if let Some(gain_db) = self.drag.remove(&ControlKey::Bus(id)) {
                     self.send_bus_gain(id, gain_db);
                 }
             }
             Message::BusMuteToggled { id, muted } => {
-                let gain_db = self.model.bus(id).map(|b| b.gain_db).unwrap_or(0.0);
+                let gain_db = self
+                    .drag
+                    .get(&ControlKey::Bus(id))
+                    .copied()
+                    .or_else(|| self.model.bus(id).map(|b| b.gain_db))
+                    .unwrap_or(0.0);
                 self.send(Request::SetBusGain { id, gain_db, muted });
             }
             Message::SendToggled { id, mix, enabled } => {
                 let gain_db = self
-                    .model
-                    .bus(id)
-                    .map(|b| b.sends.send(mix).gain_db)
+                    .drag
+                    .get(&ControlKey::Send(id, mix))
+                    .copied()
+                    .or_else(|| self.model.bus(id).map(|b| b.sends.send(mix).gain_db))
                     .unwrap_or(0.0);
                 self.send(Request::SetBusSend {
                     id,
@@ -303,24 +327,31 @@ impl L3oApp {
                 });
             }
             Message::SendGainChanged { id, mix, gain_db } => {
-                let enabled = self
-                    .model
-                    .bus(id)
-                    .map(|b| b.sends.send(mix).enabled)
-                    .unwrap_or(false);
-                self.send(Request::SetBusSend {
-                    id,
-                    mix,
-                    send: Send { enabled, gain_db },
-                });
+                if self.note_drag(ControlKey::Send(id, mix), gain_db) {
+                    self.send_bus_send(id, mix, gain_db);
+                }
+            }
+            Message::SendReleased { id, mix } => {
+                if let Some(gain_db) = self.drag.remove(&ControlKey::Send(id, mix)) {
+                    self.send_bus_send(id, mix, gain_db);
+                }
             }
             Message::MasterGainChanged { mix, gain_db } => {
-                let muted = self.master_muted(mix);
-                let next = self.master_with(mix, gain_db, muted);
-                self.send(Request::SetMaster { master: next });
+                if self.note_drag(ControlKey::Master(mix), gain_db) {
+                    self.send_master_gain(mix, gain_db);
+                }
+            }
+            Message::MasterReleased(mix) => {
+                if let Some(gain_db) = self.drag.remove(&ControlKey::Master(mix)) {
+                    self.send_master_gain(mix, gain_db);
+                }
             }
             Message::MasterMuteToggled { mix, muted } => {
-                let gain_db = self.master_gain(mix);
+                let gain_db = self
+                    .drag
+                    .get(&ControlKey::Master(mix))
+                    .copied()
+                    .unwrap_or_else(|| self.master_gain(mix));
                 let next = self.master_with(mix, gain_db, muted);
                 self.send(Request::SetMaster { master: next });
             }
@@ -429,10 +460,43 @@ impl L3oApp {
         }
     }
 
-    fn send_bus_gain(&mut self, id: u32, gain_db: f32) {
-        self.last_gain_sent.insert(id, Instant::now());
+    fn send_bus_gain(&self, id: u32, gain_db: f32) {
         let muted = self.model.bus(id).is_some_and(|b| b.muted);
         self.send(Request::SetBusGain { id, gain_db, muted });
+    }
+
+    fn send_bus_send(&self, id: u32, mix: MixId, gain_db: f32) {
+        let enabled = self
+            .model
+            .bus(id)
+            .map(|b| b.sends.send(mix).enabled)
+            .unwrap_or(false);
+        self.send(Request::SetBusSend {
+            id,
+            mix,
+            send: Send { enabled, gain_db },
+        });
+    }
+
+    fn send_master_gain(&self, mix: MixId, gain_db: f32) {
+        let muted = self.master_muted(mix);
+        let next = self.master_with(mix, gain_db, muted);
+        self.send(Request::SetMaster { master: next });
+    }
+
+    /// Records a live drag value and reports whether the change is due to be
+    /// sent, given [`GAIN_THROTTLE`]. The final value is always sent on
+    /// release, so a throttled interaction never loses the last position.
+    fn note_drag(&mut self, key: ControlKey, value: f32) -> bool {
+        self.drag.insert(key, value);
+        let due = self
+            .last_sent
+            .get(&key)
+            .is_none_or(|t| t.elapsed() >= GAIN_THROTTLE);
+        if due {
+            self.last_sent.insert(key, Instant::now());
+        }
+        due
     }
 
     fn master_gain(&self, mix: MixId) -> f32 {
@@ -614,10 +678,22 @@ impl L3oApp {
                 .into();
         }
         match self.model.tab {
-            Tab::Mixer => self.mixer_view(),
-            Tab::Rack => self.rack_view(),
-            Tab::Presets => self.presets_view(),
-            Tab::Settings => self.settings_view(),
+            Tab::Mixer => scrollable(self.mixer_view())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            Tab::Rack => scrollable(self.rack_view())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            Tab::Presets => scrollable(self.presets_view())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            Tab::Settings => scrollable(self.settings_view())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
         }
     }
 
@@ -653,7 +729,11 @@ impl L3oApp {
             .find(|s| s.bus == id)
             .map(|s| s.peak)
             .unwrap_or(0.0);
-        let gain_db = self.fader_drag.get(&id).copied().unwrap_or(bus.gain_db);
+        let gain_db = self
+            .drag
+            .get(&ControlKey::Bus(id))
+            .copied()
+            .unwrap_or(bus.gain_db);
 
         let fader = VSlider::new(gain_to_normal(gain_db))
             .on_gesture(move |gesture| match gesture {
@@ -691,6 +771,11 @@ impl L3oApp {
     fn send_row<'a>(&'a self, bus: &'a Bus, mix: MixId, label: &'a str) -> Element<'a, Message> {
         let id = bus.id.0;
         let send = bus.sends.send(mix);
+        let gain_db = self
+            .drag
+            .get(&ControlKey::Send(id, mix))
+            .copied()
+            .unwrap_or(send.gain_db);
         row![
             checkbox(send.enabled).on_toggle(move |enabled| Message::SendToggled {
                 id,
@@ -698,9 +783,10 @@ impl L3oApp {
                 enabled
             }),
             text(label).size(11),
-            slider(SEND_MIN_DB..=SEND_MAX_DB, send.gain_db, move |gain_db| {
+            slider(SEND_MIN_DB..=SEND_MAX_DB, gain_db, move |gain_db| {
                 Message::SendGainChanged { id, mix, gain_db }
-            }),
+            })
+            .on_release(Message::SendReleased { id, mix }),
         ]
         .spacing(4)
         .align_y(Alignment::Center)
@@ -717,13 +803,18 @@ impl L3oApp {
     }
 
     fn master_column(&self, mix: MixId, title_key: &str) -> Element<'_, Message> {
-        let gain_db = self.master_gain(mix);
         let muted = self.master_muted(mix);
+        let gain_db = self
+            .drag
+            .get(&ControlKey::Master(mix))
+            .copied()
+            .unwrap_or_else(|| self.master_gain(mix));
         column![
             text(self.t(title_key)).font(bold()),
             slider(-60.0..=12.0, gain_db, move |gain_db| {
                 Message::MasterGainChanged { mix, gain_db }
             })
+            .on_release(Message::MasterReleased(mix))
             .width(Length::Fixed(200.0)),
             checkbox(muted)
                 .label(self.t(keys::MIXER_MUTE))

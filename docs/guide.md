@@ -188,9 +188,11 @@ protocol (`l3o_daemon::ipc::Request`) additionally covers:
 - **Effect chains**: `SetChainBypass`, `SetEffectBypass`, `ReorderChain`,
   `ResetChain` per bus.
 - **Presets**: `LoadPreset`, `SavePreset`, `RemovePreset`, `ListPresets`
-  (validated, atomic, symlink-safe, with last-known-good restore).
+  (validated, atomic, symlink-safe, with last-known-good restore). Save and
+  remove echo the resulting list, so clients never display a stale preset.
 - **Config**: `GetConfig`, `SetConfig` patch (devices, block size, theme,
-  language, hotkey bindings).
+  language, hotkey bindings). `SetConfig` echoes the applied config, so a
+  client can refresh its theme/language without a second round trip.
 - **Subscriptions**: `Subscribe` switches a connection to push mode for live
   meters/status (30–60 Hz).
 - **Safety**: `Panic` (sticky global mute that rejects mutating requests

@@ -22,7 +22,13 @@ fn main() -> ExitCode {
 
     match iced::application(L3oApp::new, L3oApp::update, L3oApp::view)
         .title(i18n::t("en", keys::APP_TITLE))
-        .window_size((960u32, 600u32))
+        // The mixer needs ~780 px for six strips; below that the layout would
+        // be clipped (the body only scrolls vertically).
+        .window(iced::window::Settings {
+            size: iced::Size::new(960.0, 600.0),
+            min_size: Some(iced::Size::new(780.0, 480.0)),
+            ..Default::default()
+        })
         .subscription(L3oApp::subscription)
         .theme(L3oApp::theme)
         .run()

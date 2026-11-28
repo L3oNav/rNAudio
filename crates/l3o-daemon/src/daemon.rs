@@ -230,15 +230,19 @@ impl Daemon {
                 self.store
                     .remove(&name)
                     .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
-                Ok((self.status(), None))
+                Ok((
+                    self.status(),
+                    Some(ResultBody::PresetList {
+                        names: self.preset_names()?,
+                    }),
+                ))
             }
-            Request::ListPresets => {
-                let names = self
-                    .store
-                    .list()
-                    .map_err(|e| err(ErrorCode::Internal, format!("cannot list presets: {e}")))?;
-                Ok((self.status(), Some(ResultBody::PresetList { names })))
-            }
+            Request::ListPresets => Ok((
+                self.status(),
+                Some(ResultBody::PresetList {
+                    names: self.preset_names()?,
+                }),
+            )),
             Request::GetConfig => Ok((
                 self.status(),
                 Some(ResultBody::Config {
@@ -256,7 +260,14 @@ impl Daemon {
                         format!("config applied but could not be saved: {e}"),
                     ));
                 }
-                Ok((self.status(), None))
+                // Echo the applied config so clients reflect theme/language
+                // changes without a second round trip.
+                Ok((
+                    self.status(),
+                    Some(ResultBody::Config {
+                        config: self.config.clone(),
+                    }),
+                ))
             }
             Request::Subscribe { .. } => Err(err(
                 ErrorCode::MalformedRequest,
@@ -377,7 +388,18 @@ impl Daemon {
         self.store
             .save_overwrite(name, preset)
             .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
-        Ok((self.status(), None))
+        Ok((
+            self.status(),
+            Some(ResultBody::PresetList {
+                names: self.preset_names()?,
+            }),
+        ))
+    }
+
+    fn preset_names(&self) -> Result<Vec<String>, ErrorReport> {
+        self.store
+            .list()
+            .map_err(|e| err(ErrorCode::Internal, format!("cannot list presets: {e}")))
     }
 
     fn send(&mut self, control: Control) -> Result<StatusReport, ErrorReport> {
@@ -602,10 +624,17 @@ mod tests {
         let mut d = daemon();
         let mut preset = Preset::default();
         preset.bus_mut(BusId(1)).unwrap().gain_db = -9.0;
-        ok_status(d.handle(Request::SavePreset {
-            name: "stream".into(),
-            preset: preset.clone(),
-        }));
+        let (_, result) = d
+            .handle(Request::SavePreset {
+                name: "stream".into(),
+                preset: preset.clone(),
+            })
+            .unwrap();
+        let ResultBody::PresetList { names } = result.unwrap() else {
+            panic!("expected PresetList");
+        };
+        assert_eq!(names, vec!["stream".to_string()]);
+
         let (_, result) = d.handle(Request::ListPresets).unwrap();
         let ResultBody::PresetList { names } = result.unwrap() else {
             panic!("expected PresetList");
@@ -627,6 +656,18 @@ mod tests {
                 ..
             })
         ));
+
+        // Removal echoes the remaining list too, so clients never show a
+        // preset that no longer exists on disk.
+        let (_, result) = d
+            .handle(Request::RemovePreset {
+                name: "stream".into(),
+            })
+            .unwrap();
+        let ResultBody::PresetList { names } = result.unwrap() else {
+            panic!("expected PresetList");
+        };
+        assert!(names.is_empty());
     }
 
     #[test]
@@ -653,13 +694,22 @@ mod tests {
         };
         assert_eq!(config, Config::default());
 
-        ok_status(d.handle(Request::SetConfig {
-            patch: ConfigPatch {
-                language: Some("es".into()),
-                block_frames: Some(256),
-                ..ConfigPatch::default()
-            },
-        }));
+        let (_, result) = d
+            .handle(Request::SetConfig {
+                patch: ConfigPatch {
+                    language: Some("es".into()),
+                    block_frames: Some(256),
+                    ..ConfigPatch::default()
+                },
+            })
+            .unwrap();
+        // The applied config is echoed back, so clients can reflect the new
+        // theme/language immediately.
+        let ResultBody::Config { config } = result.unwrap() else {
+            panic!("expected Config");
+        };
+        assert_eq!(config.language, "es");
+        assert_eq!(config.block_frames, 256);
         assert_eq!(d.block_frames, 256);
         // Written to the daemon's (temp) config path and reloadable.
         let reloaded = Config::load(&d.dirs.config_path()).unwrap();
