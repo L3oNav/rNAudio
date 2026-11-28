@@ -11,6 +11,17 @@ use l3o_daemon::config::DataDirs;
 use l3o_daemon::daemon::Daemon;
 use l3o_daemon::server;
 
+/// `--verbose` / `-v`: debug for the daemon's own crates, `warn` for the rest
+/// so a debug run is readable.
+const VERBOSE_FILTER: &str =
+    "l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
+
+fn verbose() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--verbose" || arg == "-v")
+}
+
 /// Optional command-line block-size override: `--block-frames 256`.
 fn block_frames_override() -> Option<usize> {
     let mut args = std::env::args().skip(1);
@@ -33,12 +44,18 @@ fn block_frames_override() -> Option<usize> {
 }
 
 fn main() -> ExitCode {
+    let filter = if verbose() {
+        tracing_subscriber::EnvFilter::new(VERBOSE_FILTER)
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+    };
+    // stderr keeps logs separate from any stdout a caller may parse.
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .init();
+    tracing::debug!(pid = std::process::id(), "l3od starting");
 
     let path = server::socket_path();
     let listener = match server::bind(&path) {

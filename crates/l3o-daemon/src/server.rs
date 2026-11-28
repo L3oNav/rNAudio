@@ -206,6 +206,7 @@ fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) -> Result<
                     .meter_push_rate_hz;
                 let rate_hz = rate_hz.min(cap).max(1);
                 subscribed = true;
+                tracing::debug!(?push, rate_hz, "client subscribed");
                 // The connection is now long-lived: without a subscription a
                 // silent client is reaped after READ_TIMEOUT, but subscribers
                 // send nothing by design. Dead subscribers are detected when
@@ -220,11 +221,17 @@ fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) -> Result<
                     .map_err(|_| WireError::Malformed)?;
             }
             request => {
+                tracing::debug!(?request, "ipc request");
                 let (status, result) = {
                     let mut daemon = daemon.lock().unwrap_or_else(|e| e.into_inner());
                     match daemon.handle(request) {
                         Ok(pair) => pair,
                         Err(error) => {
+                            tracing::warn!(
+                                code = ?error.code,
+                                message = %error.message,
+                                "request rejected"
+                            );
                             let raw = write_response(&response_err(frame.seq, error))?;
                             writer
                                 .lock()

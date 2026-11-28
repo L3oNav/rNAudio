@@ -275,6 +275,7 @@ impl L3oApp {
     }
 
     fn send(&self, request: Request) {
+        tracing::debug!(?request, "ui intent");
         let _ = self.requests.send(request);
     }
 
@@ -296,7 +297,15 @@ impl L3oApp {
                 if let Event::ConfigLoaded(config) = &event {
                     self.settings = Some(SettingsDraft::from(config));
                 }
+                let previous_conn = self.model.conn.clone();
+                let previous_engine = self.model.engine();
                 self.model.apply(event);
+                if previous_conn != self.model.conn {
+                    tracing::info!(state = ?self.model.conn, "connection state changed");
+                }
+                if previous_engine != self.model.engine() {
+                    tracing::info!(engine = ?self.model.engine(), "engine state changed");
+                }
                 // Only the connection that follows our own daemon launch
                 // starts the engine: an already-running daemon keeps the state
                 // its user chose, including a deliberate stop.

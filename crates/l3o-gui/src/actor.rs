@@ -170,7 +170,11 @@ fn request_worker(rx: mpsc::Receiver<Request>, events: event_mpsc::UnboundedSend
                             let _ = events.unbounded_send(Event::PresetNames(names));
                         }
                         Some(ResultBody::Config { config }) => {
-                            tracing::debug!(?config.theme, language = %config.language, "config received");
+                            tracing::debug!(
+                                theme = ?config.theme,
+                                language = %config.language,
+                                "config received"
+                            );
                             let _ = events.unbounded_send(Event::ConfigLoaded(config));
                         }
                         Some(ResultBody::OutputDevices { devices }) => {
