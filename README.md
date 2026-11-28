@@ -41,7 +41,7 @@ Daemon control and GUI (Phase 4, in progress): IPC v2 adds persistent
 connections with meter/status push subscriptions, effect-chain controls,
 preset load/save/list/remove, validated atomic configuration (symlink-safe,
 last-known-good), global panic (sticky, rejects mutating requests until
-cleared), and "hear the stream" engine tap. `l3o-gui` (egui) is a thin client
+cleared), and "hear the stream" engine tap. `l3o-gui` (iced) is a thin client
 over that socket: mixer strips with meters, master sections, effect rack,
 presets, and settings (language EN/ES, theme, block size, devices, hotkey
 bindings), with keyboard shortcuts for the primary workflows. Accessibility
@@ -248,7 +248,7 @@ crates/
   l3o-pw/                  # PipeWire sink lifecycle (Phase 3, tests red)
   l3o-daemon/              # l3od: engine process, IPC v2, config, presets
   l3o-cli/                 # l3o (CLI and smoke tests)
-  l3o-gui/                 # l3o-gui: egui client over the daemon socket
+  l3o-gui/                 # l3o-gui: iced client over the daemon socket
 xtask/                     # workspace automation
 .github/workflows/ci.yml   # CI
 ```

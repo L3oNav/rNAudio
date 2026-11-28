@@ -1,36 +1,236 @@
-//! The egui layer: renders [`GuiModel`] state and forwards user intents as
+//! The iced layer: renders [`GuiModel`] state and forwards user intents as
 //! IPC requests. All decisions live in the model or the daemon; this file
 //! only draws widgets and sends messages.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::channel::mpsc as event_mpsc;
+use futures::stream::{self, BoxStream};
+
+use iced::keyboard::{self, Key};
+use iced::widget::{
+    Space, button, checkbox, column, container, pick_list, progress_bar, row, rule, slider, text,
+    text_input,
+};
+use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
+
+use iced_audio::VSlider;
+use iced_audio::virtual_slider::Gesture;
+
 use l3o_core::{Bus, EffectSpec, Master, MixId, Send};
-use l3o_daemon::config::{ConfigPatch, Theme};
+use l3o_daemon::config::{Config, ConfigPatch, Theme as ConfigTheme};
 use l3o_daemon::ipc::{EngineState, Request, StatusReport};
 
 use crate::i18n::{self, keys};
-use crate::model::{ConnState, Event, GuiModel, Tab};
+use crate::model::{ConnState, Event, GuiModel, Tab, shortcut_for};
 
 /// Minimum interval between gain requests while a fader is dragged. The
-/// final value is always sent on release.
+/// final value is always sent when the gesture ends.
 const GAIN_THROTTLE: Duration = Duration::from_millis(40);
+
+/// Fader range in dB (the mixer strip's gain span).
+const FADER_MIN_DB: f32 = -60.0;
+const FADER_MAX_DB: f32 = 12.0;
+
+const SEND_MIN_DB: f32 = -24.0;
+const SEND_MAX_DB: f32 = 12.0;
+
+fn gain_to_normal(gain_db: f32) -> f32 {
+    ((gain_db - FADER_MIN_DB) / (FADER_MAX_DB - FADER_MIN_DB)).clamp(0.0, 1.0)
+}
+
+fn normal_to_gain(normal: f32) -> f32 {
+    FADER_MIN_DB + normal.clamp(0.0, 1.0) * (FADER_MAX_DB - FADER_MIN_DB)
+}
+
+/// The actor's event receiver behind a shared slot, so the fn-pointer
+/// subscription builder (which cannot capture state) can take it exactly
+/// once. The manual `Hash` impl gives the subscription a constant identity:
+/// iced creates the stream on the first call and keeps it alive, dropping
+/// the `pending` streams later calls would build.
+#[derive(Clone)]
+struct SharedEvents(Arc<Mutex<Option<event_mpsc::UnboundedReceiver<Event>>>>);
+
+impl Hash for SharedEvents {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::any::TypeId::of::<Self>().hash(state);
+    }
+}
+
+fn event_stream(shared: &SharedEvents) -> BoxStream<'static, Message> {
+    let receiver = shared.0.lock().ok().and_then(|mut slot| slot.take());
+    match receiver {
+        Some(receiver) => Box::pin(receiver.map(Message::Event)),
+        None => Box::pin(stream::pending()),
+    }
+}
+
+/// A `pick_list` option: a value plus its display label.
+#[derive(Debug, Clone, PartialEq)]
+struct Choice<T: PartialEq>(T, String);
+
+impl<T: PartialEq> std::fmt::Display for Choice<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// Editable copy of the daemon config shown in Settings. Synced from every
+/// `ConfigLoaded` event; Apply sends the diff as a `ConfigPatch`.
+#[derive(Debug, Clone, PartialEq)]
+struct SettingsDraft {
+    language: String,
+    theme: ConfigTheme,
+    block_frames: u32,
+    output_device: String,
+    panic_shortcut: String,
+    hear_stream_shortcut: String,
+}
+
+impl From<&Config> for SettingsDraft {
+    fn from(config: &Config) -> Self {
+        Self {
+            language: config.language.clone(),
+            theme: config.theme,
+            block_frames: config.block_frames,
+            output_device: config.output_device.clone().unwrap_or_default(),
+            panic_shortcut: config.shortcuts.panic.clone().unwrap_or_default(),
+            hear_stream_shortcut: config.shortcuts.hear_stream.clone().unwrap_or_default(),
+        }
+    }
+}
+
+impl SettingsDraft {
+    /// The patch that would turn `config` into this draft (empty if equal).
+    fn patch(&self, config: &Config) -> ConfigPatch {
+        let mut patch = ConfigPatch::default();
+        if self.language != config.language {
+            patch.language = Some(self.language.clone());
+        }
+        if self.theme != config.theme {
+            patch.theme = Some(self.theme);
+        }
+        if self.block_frames != config.block_frames {
+            patch.block_frames = Some(self.block_frames);
+        }
+        let device = nonempty(&self.output_device);
+        if device != config.output_device {
+            patch.output_device = Some(device);
+        }
+        let panic = nonempty(&self.panic_shortcut);
+        let hear_stream = nonempty(&self.hear_stream_shortcut);
+        if panic != config.shortcuts.panic || hear_stream != config.shortcuts.hear_stream {
+            patch.shortcuts = Some(l3o_daemon::config::Shortcuts {
+                panic,
+                hear_stream,
+                ..config.shortcuts.clone()
+            });
+        }
+        patch
+    }
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// Something arrived from the daemon over the actor channel.
+    Event(Event),
+    /// A key press no widget consumed (see [`keyboard::listen`]).
+    KeyPressed(keyboard::Event),
+    ToggleEngine,
+    ToggleHearStream,
+    Panic,
+    PanicClear,
+    SelectTab(Tab),
+    DismissBanner,
+    FaderStart(u32),
+    FaderDrag {
+        id: u32,
+        normal: f32,
+    },
+    FaderEnd(u32),
+    BusMuteToggled {
+        id: u32,
+        muted: bool,
+    },
+    SendToggled {
+        id: u32,
+        mix: MixId,
+        enabled: bool,
+    },
+    SendGainChanged {
+        id: u32,
+        mix: MixId,
+        gain_db: f32,
+    },
+    MasterGainChanged {
+        mix: MixId,
+        gain_db: f32,
+    },
+    MasterMuteToggled {
+        mix: MixId,
+        muted: bool,
+    },
+    RackBusSelected(u32),
+    ChainBypassToggled(bool),
+    MoveEffect {
+        from: usize,
+        to: usize,
+    },
+    ResetChain,
+    LoadPreset(String),
+    DeletePreset(String),
+    PresetDraftChanged(String),
+    SavePreset,
+    LanguageSelected(String),
+    ThemeSelected(ConfigTheme),
+    BlockFramesSelected(u32),
+    OutputDeviceChanged(String),
+    PanicShortcutChanged(String),
+    HearStreamShortcutChanged(String),
+    ApplyConfig,
+}
 
 pub struct L3oApp {
     model: GuiModel,
-    events: mpsc::Receiver<Event>,
     requests: mpsc::Sender<Request>,
+    events: SharedEvents,
     last_gain_sent: HashMap<u32, Instant>,
+    /// Live fader values while a drag gesture is in flight, so the fader
+    /// tracks the pointer instead of rubber-banding to the last daemon echo.
+    fader_drag: HashMap<u32, f32>,
+    settings: Option<SettingsDraft>,
+}
+
+impl Default for L3oApp {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl L3oApp {
-    pub fn new(actor: crate::actor::Actor) -> Self {
+    pub fn new() -> Self {
+        let actor = crate::actor::spawn();
         Self {
             model: GuiModel::default(),
-            events: actor.events,
             requests: actor.requests,
+            events: SharedEvents(Arc::new(Mutex::new(Some(actor.events)))),
             last_gain_sent: HashMap::new(),
+            fader_drag: HashMap::new(),
+            settings: None,
         }
     }
 
@@ -38,473 +238,735 @@ impl L3oApp {
         let _ = self.requests.send(request);
     }
 
-    fn drain_events(&mut self) {
-        for event in self.events.try_iter() {
-            self.model.apply(event);
-        }
-    }
-
     fn t(&self, key: &str) -> &'static str {
         i18n::t(self.model.language(), key)
     }
 
-    fn apply_theme(&self, ctx: &egui::Context) {
-        let theme = self
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Event(event) => {
+                if let Event::ConfigLoaded(config) = &event {
+                    self.settings = Some(SettingsDraft::from(config));
+                }
+                self.model.apply(event);
+            }
+            Message::KeyPressed(event) => self.handle_key(event),
+            Message::ToggleEngine => {
+                let request = match self.model.engine() {
+                    Some(EngineState::Running) => Request::EngineStop,
+                    _ => Request::EngineStart,
+                };
+                self.send(request);
+            }
+            Message::ToggleHearStream => {
+                self.send(Request::HearStream {
+                    enabled: !self.model.hear_stream(),
+                });
+            }
+            Message::Panic => self.send(Request::Panic),
+            Message::PanicClear => self.send(Request::PanicClear),
+            Message::SelectTab(tab) => self.model.tab = tab,
+            Message::DismissBanner => self.model.banner = None,
+            Message::FaderStart(id) => {
+                self.fader_drag.remove(&id);
+            }
+            Message::FaderDrag { id, normal } => {
+                let gain_db = normal_to_gain(normal);
+                self.fader_drag.insert(id, gain_db);
+                let due = self
+                    .last_gain_sent
+                    .get(&id)
+                    .is_none_or(|t| t.elapsed() >= GAIN_THROTTLE);
+                if due {
+                    self.send_bus_gain(id, gain_db);
+                }
+            }
+            Message::FaderEnd(id) => {
+                if let Some(gain_db) = self.fader_drag.remove(&id) {
+                    self.send_bus_gain(id, gain_db);
+                }
+            }
+            Message::BusMuteToggled { id, muted } => {
+                let gain_db = self.model.bus(id).map(|b| b.gain_db).unwrap_or(0.0);
+                self.send(Request::SetBusGain { id, gain_db, muted });
+            }
+            Message::SendToggled { id, mix, enabled } => {
+                let gain_db = self
+                    .model
+                    .bus(id)
+                    .map(|b| b.sends.send(mix).gain_db)
+                    .unwrap_or(0.0);
+                self.send(Request::SetBusSend {
+                    id,
+                    mix,
+                    send: Send { enabled, gain_db },
+                });
+            }
+            Message::SendGainChanged { id, mix, gain_db } => {
+                let enabled = self
+                    .model
+                    .bus(id)
+                    .map(|b| b.sends.send(mix).enabled)
+                    .unwrap_or(false);
+                self.send(Request::SetBusSend {
+                    id,
+                    mix,
+                    send: Send { enabled, gain_db },
+                });
+            }
+            Message::MasterGainChanged { mix, gain_db } => {
+                let muted = self.master_muted(mix);
+                let next = self.master_with(mix, gain_db, muted);
+                self.send(Request::SetMaster { master: next });
+            }
+            Message::MasterMuteToggled { mix, muted } => {
+                let gain_db = self.master_gain(mix);
+                let next = self.master_with(mix, gain_db, muted);
+                self.send(Request::SetMaster { master: next });
+            }
+            Message::RackBusSelected(id) => self.model.rack_bus = id,
+            Message::ChainBypassToggled(bypassed) => {
+                self.send(Request::SetChainBypass {
+                    id: self.model.rack_bus,
+                    bypassed,
+                });
+            }
+            Message::MoveEffect { from, to } => {
+                if let Some(bus) = self.model.bus(self.model.rack_bus) {
+                    let count = bus.effects.len();
+                    if from < count && to < count {
+                        let mut order: Vec<u16> = (0..count as u16).collect();
+                        order.swap(from, to);
+                        self.send(Request::ReorderChain {
+                            id: bus.id.0,
+                            order,
+                        });
+                    }
+                }
+            }
+            Message::ResetChain => {
+                self.send(Request::ResetChain {
+                    id: self.model.rack_bus,
+                });
+            }
+            Message::LoadPreset(name) => self.send(Request::LoadPreset { name }),
+            Message::DeletePreset(name) => self.send(Request::RemovePreset { name }),
+            Message::PresetDraftChanged(draft) => self.model.preset_draft = draft,
+            Message::SavePreset => {
+                let name = self.model.preset_draft.trim().to_string();
+                if !name.is_empty()
+                    && let Some(status) = self.model.status.clone()
+                {
+                    self.send(Request::SavePreset {
+                        name,
+                        preset: preset_from_status(&status),
+                    });
+                    self.model.preset_draft.clear();
+                }
+            }
+            Message::LanguageSelected(language) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.language = language;
+                }
+            }
+            Message::ThemeSelected(theme) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.theme = theme;
+                }
+            }
+            Message::BlockFramesSelected(block_frames) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.block_frames = block_frames;
+                }
+            }
+            Message::OutputDeviceChanged(device) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.output_device = device;
+                }
+            }
+            Message::PanicShortcutChanged(shortcut) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.panic_shortcut = shortcut;
+                }
+            }
+            Message::HearStreamShortcutChanged(shortcut) => {
+                if let Some(draft) = &mut self.settings {
+                    draft.hear_stream_shortcut = shortcut;
+                }
+            }
+            Message::ApplyConfig => {
+                if let (Some(config), Some(draft)) = (&self.model.config, &self.settings) {
+                    let patch = draft.patch(config);
+                    if patch != ConfigPatch::default() {
+                        self.send(Request::SetConfig { patch });
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn handle_key(&mut self, event: keyboard::Event) {
+        // Key repeat is ignored so holding Ctrl+P cannot oscillate panic.
+        // [`keyboard::listen`] only yields events no widget captured, so
+        // keys typed into a text input never reach the shortcuts.
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let Key::Character(character) = key else {
+            return;
+        };
+        if let Some(shortcut) = shortcut_for(character.as_str(), modifiers.control())
+            && let Some(request) = self.model.apply_shortcut(shortcut)
+        {
+            self.send(request);
+        }
+    }
+
+    fn send_bus_gain(&mut self, id: u32, gain_db: f32) {
+        self.last_gain_sent.insert(id, Instant::now());
+        let muted = self.model.bus(id).is_some_and(|b| b.muted);
+        self.send(Request::SetBusGain { id, gain_db, muted });
+    }
+
+    fn master_gain(&self, mix: MixId) -> f32 {
+        match self.model.master() {
+            Some(master) => match mix {
+                MixId::Monitor => master.monitor_gain_db,
+                MixId::Stream => master.stream_gain_db,
+            },
+            None => 0.0,
+        }
+    }
+
+    fn master_muted(&self, mix: MixId) -> bool {
+        match self.model.master() {
+            Some(master) => match mix {
+                MixId::Monitor => master.monitor_muted,
+                MixId::Stream => master.stream_muted,
+            },
+            None => false,
+        }
+    }
+
+    /// Builds the next master, applying one control's change to the snapshot.
+    fn master_with(&self, mix: MixId, gain_db: f32, muted: bool) -> Master {
+        let mut next = self.model.master().copied().unwrap_or_default();
+        match mix {
+            MixId::Monitor => {
+                next.monitor_gain_db = gain_db;
+                next.monitor_muted = muted;
+            }
+            MixId::Stream => {
+                next.stream_gain_db = gain_db;
+                next.stream_muted = muted;
+            }
+        }
+        next
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let daemon = Subscription::run_with(self.events.clone(), event_stream);
+        let keys = keyboard::listen().map(Message::KeyPressed);
+        Subscription::batch([daemon, keys])
+    }
+
+    pub fn theme(&self) -> Theme {
+        match self
             .model
             .config
             .as_ref()
             .map(|c| c.theme)
-            .unwrap_or(Theme::Dark);
-        match theme {
-            Theme::Dark => ctx.set_theme(egui::Theme::Dark),
-            Theme::Light => ctx.set_theme(egui::Theme::Light),
+            .unwrap_or(ConfigTheme::Dark)
+        {
+            ConfigTheme::Dark => Theme::Dark,
+            ConfigTheme::Light => Theme::Light,
         }
     }
 
-    /// Keyboard shortcuts (see [`crate::model::shortcut_for`]). Skipped
-    /// while a text field has focus so typing never triggers audio actions.
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
-            return;
+    pub fn view(&self) -> Element<'_, Message> {
+        let mut content = column![self.top_bar()];
+        if self.model.panicked() {
+            content = content.push(self.panic_strip());
         }
-        use crate::model::{Shortcut, shortcut_for};
-        let mut fired: Vec<Shortcut> = Vec::new();
-        ctx.input_mut(|input| {
-            for key in [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::H,
-                egui::Key::P,
-            ] {
-                let modifiers = if matches!(key, egui::Key::H | egui::Key::P) {
-                    egui::Modifiers::CTRL
-                } else {
-                    egui::Modifiers::NONE
-                };
-                if input.consume_key(modifiers, key)
-                    && let Some(shortcut) = shortcut_for(key.name(), modifiers.ctrl)
-                {
-                    fired.push(shortcut);
-                }
-            }
-        });
-        for shortcut in fired {
-            if let Some(request) = self.model.apply_shortcut(shortcut) {
-                self.send(request);
-            }
+        content = content.push(self.body());
+        if let Some(banner) = &self.model.banner {
+            content = content.push(self.banner_view(banner));
         }
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
-}
 
-impl eframe::App for L3oApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-        self.apply_theme(ctx);
-        self.handle_shortcuts(ctx);
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            top_bar(self, ui);
-        });
-        if let Some(message) = self.model.banner.clone() {
-            egui::TopBottomPanel::bottom("banner").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_RED, &message);
-                    if ui.button(self.t(keys::BANNER_DISMISSED)).clicked() {
-                        self.model.banner = None;
-                    }
-                });
-            });
-        }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.model.panicked() {
-                panic_strip(self, ui);
-            }
-            if !self.model.connected() {
-                disconnected(self, ui);
-                return;
-            }
-            match self.model.tab {
-                Tab::Mixer => mixer_view(self, ui),
-                Tab::Rack => rack_view(self, ui),
-                Tab::Presets => presets_view(self, ui),
-                Tab::Settings => settings_view(self, ui),
-            }
-        });
-
-        // Keep repainting so meter pushes animate at ~30 fps without input.
-        ctx.request_repaint_after(Duration::from_millis(33));
-    }
-}
-
-fn top_bar(app: &mut L3oApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        // Connection indicator.
-        let (dot, label) = match &app.model.conn {
+    fn top_bar(&self) -> Element<'_, Message> {
+        let (dot, label) = match &self.model.conn {
             ConnState::Connected => (
-                egui::Color32::from_rgb(80, 200, 100),
-                app.t(keys::ENGINE_RUNNING).to_string(),
+                Color::from_rgb8(80, 200, 100),
+                self.t(keys::ENGINE_RUNNING).to_string(),
             ),
             ConnState::Connecting => (
-                egui::Color32::GRAY,
-                app.t(keys::CONN_CONNECTING).to_string(),
+                Color::from_rgb8(140, 140, 140),
+                self.t(keys::CONN_CONNECTING).to_string(),
             ),
             ConnState::Reconnecting { attempt } => (
-                egui::Color32::YELLOW,
-                format!("{} (#{attempt})", app.t(keys::CONN_RETRYING)),
+                Color::from_rgb8(220, 190, 60),
+                format!("{} (#{attempt})", self.t(keys::CONN_RETRYING)),
             ),
             ConnState::Unavailable => (
-                egui::Color32::LIGHT_RED,
-                app.t(keys::CONN_UNAVAILABLE).to_string(),
+                Color::from_rgb8(230, 90, 90),
+                self.t(keys::CONN_UNAVAILABLE).to_string(),
             ),
         };
-        ui.colored_label(dot, "●");
-        ui.label(label);
 
-        ui.separator();
+        let engine_label = match self.model.engine() {
+            Some(EngineState::Running) => self.t(keys::ENGINE_STOP),
+            _ => self.t(keys::ENGINE_START),
+        };
 
-        // Engine start/stop.
-        match app.model.engine() {
-            Some(EngineState::Running) => {
-                if ui.button(app.t(keys::ENGINE_STOP)).clicked() {
-                    app.send(Request::EngineStop);
-                }
-            }
-            _ => {
-                if ui.button(app.t(keys::ENGINE_START)).clicked() {
-                    app.send(Request::EngineStart);
-                }
-            }
-        }
+        let hear_style = if self.model.hear_stream() {
+            button::primary
+        } else {
+            button::secondary
+        };
 
-        ui.separator();
+        let panic_button = if self.model.panicked() {
+            button(text(self.t(keys::ACTION_PANIC_CLEAR)).font(bold()))
+                .on_press(Message::PanicClear)
+        } else {
+            button(text(self.t(keys::ACTION_PANIC)).font(bold()))
+                .style(button::danger)
+                .on_press(Message::Panic)
+        };
 
-        // Hear the stream toggle.
-        let hear = app.model.hear_stream();
-        if ui
-            .selectable_label(hear, app.t(keys::ACTION_HEAR_STREAM))
-            .clicked()
-        {
-            app.send(Request::HearStream { enabled: !hear });
-        }
+        let mut bar = row![
+            text("●").color(dot),
+            text(label),
+            button(engine_label).on_press(Message::ToggleEngine),
+            button(self.t(keys::ACTION_HEAR_STREAM))
+                .style(hear_style)
+                .on_press(Message::ToggleHearStream),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Global panic: prominent, one click, reversible.
-            if app.model.panicked() {
-                if ui
-                    .button(egui::RichText::new(app.t(keys::ACTION_PANIC_CLEAR)).strong())
-                    .clicked()
-                {
-                    app.send(Request::PanicClear);
-                }
-            } else if ui
-                .button(
-                    egui::RichText::new(app.t(keys::ACTION_PANIC))
-                        .color(egui::Color32::WHITE)
-                        .background_color(egui::Color32::from_rgb(180, 30, 30)),
-                )
-                .clicked()
-            {
-                app.send(Request::Panic);
-            }
-        });
-
-        ui.separator();
-
-        // Tabs.
         for (tab, label_key) in [
             (Tab::Mixer, keys::TAB_MIXER),
             (Tab::Rack, keys::TAB_RACK),
             (Tab::Presets, keys::TAB_PRESETS),
             (Tab::Settings, keys::TAB_SETTINGS),
         ] {
-            if ui
-                .selectable_label(app.model.tab == tab, app.t(label_key))
-                .clicked()
-            {
-                app.model.tab = tab;
-            }
-        }
-    });
-}
-
-fn panic_strip(app: &L3oApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.painter().rect_filled(
-        ui.available_rect_before_wrap(),
-        4.0,
-        egui::Color32::from_rgb(140, 20, 20),
-    );
-    ui.colored_label(
-        egui::Color32::WHITE,
-        egui::RichText::new(format!("⚠ {}", app.t(keys::ACTION_PANICKED))).strong(),
-    );
-    ui.add_space(4.0);
-}
-
-fn disconnected(app: &L3oApp, ui: &mut egui::Ui) {
-    ui.centered_and_justified(|ui| {
-        ui.heading(app.t(keys::CONN_UNAVAILABLE));
-    });
-}
-
-fn mixer_view(app: &mut L3oApp, ui: &mut egui::Ui) {
-    let buses = app.model.buses().to_vec();
-    if buses.is_empty() {
-        ui.label(app.t(keys::CONN_CONNECTING));
-        return;
-    }
-    let sources = app
-        .model
-        .status
-        .as_ref()
-        .and_then(|s| s.sources.clone())
-        .unwrap_or_default();
-
-    ui.horizontal_wrapped(|ui| {
-        for bus in &buses {
-            strip(app, ui, bus, &sources);
-        }
-    });
-
-    ui.separator();
-    ui.horizontal(|ui| {
-        if let Some(master) = app.model.master().copied() {
-            master_section(app, ui, master);
-        }
-    });
-}
-
-fn strip(app: &mut L3oApp, ui: &mut egui::Ui, bus: &Bus, sources: &[l3o_io::SourceSnapshot]) {
-    let peak = sources
-        .iter()
-        .find(|s| s.bus == bus.id.0)
-        .map(|s| s.peak)
-        .unwrap_or(0.0);
-
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(96.0);
-        ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(&bus.name).strong());
-            ui.add(
-                egui::ProgressBar::new(peak.clamp(0.0, 1.0))
-                    .desired_height(6.0)
-                    .fill(egui::Color32::from_rgb(90, 170, 255)),
+            let style = if self.model.tab == tab {
+                button::primary
+            } else {
+                button::text
+            };
+            bar = bar.push(
+                button(self.t(label_key))
+                    .style(style)
+                    .on_press(Message::SelectTab(tab)),
             );
+        }
 
-            // Fader.
-            let mut gain_db = bus.gain_db;
-            let fader = egui::Slider::new(&mut gain_db, -60.0..=12.0)
-                .vertical()
-                .suffix(" dB");
-            let response = ui.add_sized([40.0, 140.0], fader);
-            if response.changed() {
-                let last = app.last_gain_sent.get(&bus.id.0).copied();
-                let due = last.is_none_or(|t| t.elapsed() >= GAIN_THROTTLE);
-                if due {
-                    app.last_gain_sent.insert(bus.id.0, Instant::now());
-                    app.send(Request::SetBusGain {
-                        id: bus.id.0,
-                        gain_db,
-                        muted: bus.muted,
+        bar.push(Space::new().width(Length::Fill))
+            .push(panic_button)
+            .padding(8)
+            .into()
+    }
+
+    fn panic_strip(&self) -> Element<'_, Message> {
+        container(
+            text(format!("⚠ {}", self.t(keys::ACTION_PANICKED)))
+                .font(bold())
+                .color(Color::WHITE),
+        )
+        .width(Length::Fill)
+        .padding([4.0, 8.0])
+        .style(|_theme| container::Style::default().background(Color::from_rgb8(140, 20, 20)))
+        .into()
+    }
+
+    fn banner_view<'a>(&'a self, message: &'a str) -> Element<'a, Message> {
+        row![
+            text(message).color(Color::from_rgb8(230, 90, 90)),
+            Space::new().width(Length::Fill),
+            button(self.t(keys::BANNER_DISMISSED)).on_press(Message::DismissBanner),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([4.0, 8.0])
+        .into()
+    }
+
+    fn body(&self) -> Element<'_, Message> {
+        if !self.model.connected() {
+            return container(text(self.t(keys::CONN_UNAVAILABLE)).size(24))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into();
+        }
+        match self.model.tab {
+            Tab::Mixer => self.mixer_view(),
+            Tab::Rack => self.rack_view(),
+            Tab::Presets => self.presets_view(),
+            Tab::Settings => self.settings_view(),
+        }
+    }
+
+    fn mixer_view(&self) -> Element<'_, Message> {
+        let buses = self.model.buses();
+        if buses.is_empty() {
+            return text(self.t(keys::CONN_CONNECTING)).into();
+        }
+        let sources = self
+            .model
+            .status
+            .as_ref()
+            .and_then(|s| s.sources.clone())
+            .unwrap_or_default();
+
+        let strips: Vec<_> = buses.iter().map(|bus| self.strip(bus, &sources)).collect();
+        let strips = row(strips).spacing(8).padding(8);
+
+        column![strips, rule::horizontal(1.0), self.master_section(),]
+            .padding(8)
+            .spacing(8)
+            .into()
+    }
+
+    fn strip<'a>(
+        &'a self,
+        bus: &'a Bus,
+        sources: &[l3o_io::SourceSnapshot],
+    ) -> Element<'a, Message> {
+        let id = bus.id.0;
+        let peak = sources
+            .iter()
+            .find(|s| s.bus == id)
+            .map(|s| s.peak)
+            .unwrap_or(0.0);
+        let gain_db = self.fader_drag.get(&id).copied().unwrap_or(bus.gain_db);
+
+        let fader = VSlider::new(gain_to_normal(gain_db))
+            .on_gesture(move |gesture| match gesture {
+                Gesture::GestureStart => Message::FaderStart(id),
+                Gesture::Gesturing(normal) => Message::FaderDrag {
+                    id,
+                    normal: normal.into(),
+                },
+                Gesture::GestureEnd => Message::FaderEnd(id),
+            })
+            .width(Length::Fixed(24.0))
+            .height(Length::Fixed(140.0));
+
+        container(
+            column![
+                text(bus.name.as_str()).font(bold()),
+                progress_bar(0.0..=1.0, peak.clamp(0.0, 1.0)).girth(Length::Fixed(6.0)),
+                fader,
+                text(format!("{gain_db:.1} dB")).size(11),
+                checkbox(bus.muted)
+                    .label(self.t(keys::MIXER_MUTE))
+                    .on_toggle(move |muted| Message::BusMuteToggled { id, muted }),
+                self.send_row(bus, MixId::Monitor, self.t(keys::MIXER_SEND_MONITOR)),
+                self.send_row(bus, MixId::Stream, self.t(keys::MIXER_SEND_STREAM)),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding(6)
+        .width(Length::Fixed(112.0))
+        .style(container::bordered_box)
+        .into()
+    }
+
+    fn send_row<'a>(&'a self, bus: &'a Bus, mix: MixId, label: &'a str) -> Element<'a, Message> {
+        let id = bus.id.0;
+        let send = bus.sends.send(mix);
+        row![
+            checkbox(send.enabled).on_toggle(move |enabled| Message::SendToggled {
+                id,
+                mix,
+                enabled
+            }),
+            text(label).size(11),
+            slider(SEND_MIN_DB..=SEND_MAX_DB, send.gain_db, move |gain_db| {
+                Message::SendGainChanged { id, mix, gain_db }
+            }),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn master_section(&self) -> Element<'_, Message> {
+        row![
+            self.master_column(MixId::Monitor, keys::MIXER_MASTER_MONITOR),
+            self.master_column(MixId::Stream, keys::MIXER_MASTER_STREAM),
+        ]
+        .spacing(24)
+        .into()
+    }
+
+    fn master_column(&self, mix: MixId, title_key: &str) -> Element<'_, Message> {
+        let gain_db = self.master_gain(mix);
+        let muted = self.master_muted(mix);
+        column![
+            text(self.t(title_key)).font(bold()),
+            slider(-60.0..=12.0, gain_db, move |gain_db| {
+                Message::MasterGainChanged { mix, gain_db }
+            })
+            .width(Length::Fixed(200.0)),
+            checkbox(muted)
+                .label(self.t(keys::MIXER_MUTE))
+                .on_toggle(move |muted| Message::MasterMuteToggled { mix, muted }),
+        ]
+        .spacing(6)
+        .into()
+    }
+
+    fn rack_view(&self) -> Element<'_, Message> {
+        let buses = self.model.buses();
+        if buses.is_empty() {
+            return text(self.t(keys::CONN_CONNECTING)).into();
+        }
+
+        let options: Vec<Choice<u32>> = buses
+            .iter()
+            .map(|bus| Choice(bus.id.0, bus.name.clone()))
+            .collect();
+        let selected = options
+            .iter()
+            .find(|choice| choice.0 == self.model.rack_bus)
+            .cloned();
+
+        let mut content = column![
+            row![
+                text(self.t(keys::RACK_TITLE)).size(20).font(bold()),
+                pick_list(options, selected, |choice: Choice<u32>| {
+                    Message::RackBusSelected(choice.0)
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .padding(8);
+
+        let Some(bus) = buses.iter().find(|b| b.id.0 == self.model.rack_bus) else {
+            return content.into();
+        };
+
+        content = content.push(
+            checkbox(bus.chain_bypassed)
+                .label(self.t(keys::RACK_BYPASS_CHAIN))
+                .on_toggle(Message::ChainBypassToggled),
+        );
+
+        if bus.effects.is_empty() {
+            content = content.push(text(self.t(keys::RACK_EMPTY)));
+        } else {
+            let count = bus.effects.len();
+            for (index, spec) in bus.effects.iter().enumerate() {
+                let mut up = button(text(format!("↑ {}", self.t(keys::RACK_MOVE_UP))));
+                if !bus.chain_bypassed && index > 0 {
+                    up = up.on_press(Message::MoveEffect {
+                        from: index,
+                        to: index - 1,
                     });
                 }
-            }
-            if response.drag_stopped() {
-                app.last_gain_sent.insert(bus.id.0, Instant::now());
-                app.send(Request::SetBusGain {
-                    id: bus.id.0,
-                    gain_db,
-                    muted: bus.muted,
-                });
-            }
-
-            // Mute.
-            let mut muted = bus.muted;
-            if ui.checkbox(&mut muted, app.t(keys::MIXER_MUTE)).changed() {
-                app.send(Request::SetBusGain {
-                    id: bus.id.0,
-                    gain_db: bus.gain_db,
-                    muted,
-                });
-            }
-
-            send_control(app, ui, bus, MixId::Monitor, keys::MIXER_SEND_MONITOR);
-            send_control(app, ui, bus, MixId::Stream, keys::MIXER_SEND_STREAM);
-        });
-    });
-}
-
-fn send_control(app: &mut L3oApp, ui: &mut egui::Ui, bus: &Bus, mix: MixId, label: &str) {
-    let send = bus.sends.send(mix);
-    let mut enabled = send.enabled;
-    let mut gain_db = send.gain_db;
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut enabled, "");
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.label(label);
-            if ui
-                .add(egui::Slider::new(&mut gain_db, -24.0..=12.0).suffix(""))
-                .changed()
-            {
-                app.send(Request::SetBusSend {
-                    id: bus.id.0,
-                    mix,
-                    send: Send { enabled, gain_db },
-                });
-            }
-        });
-    });
-    // Checkbox change is captured after the closure.
-    if enabled != send.enabled {
-        app.send(Request::SetBusSend {
-            id: bus.id.0,
-            mix,
-            send: Send { enabled, gain_db },
-        });
-    }
-}
-
-fn master_section(app: &mut L3oApp, ui: &mut egui::Ui, master: Master) {
-    for (mix, gain, muted, title_key) in [
-        (
-            MixId::Monitor,
-            master.monitor_gain_db,
-            master.monitor_muted,
-            keys::MIXER_MASTER_MONITOR,
-        ),
-        (
-            MixId::Stream,
-            master.stream_gain_db,
-            master.stream_muted,
-            keys::MIXER_MASTER_STREAM,
-        ),
-    ] {
-        ui.vertical(|ui| {
-            ui.label(egui::RichText::new(app.t(title_key)).strong());
-            let mut gain_db = gain;
-            let mut is_muted = muted;
-            if ui
-                .add(egui::Slider::new(&mut gain_db, -60.0..=12.0).suffix(" dB"))
-                .changed()
-            {
-                let next = master_with(app, mix, gain_db, is_muted);
-                app.send(Request::SetMaster { master: next });
-            }
-            if ui
-                .checkbox(&mut is_muted, app.t(keys::MIXER_MUTE))
-                .changed()
-            {
-                let next = master_with(app, mix, gain_db, is_muted);
-                app.send(Request::SetMaster { master: next });
-            }
-        });
-    }
-}
-
-/// Builds the next master, applying one control's change to the snapshot.
-fn master_with(app: &L3oApp, mix: MixId, gain_db: f32, muted: bool) -> Master {
-    let mut next = app.model.master().copied().unwrap_or_default();
-    match mix {
-        MixId::Monitor => {
-            next.monitor_gain_db = gain_db;
-            next.monitor_muted = muted;
-        }
-        MixId::Stream => {
-            next.stream_gain_db = gain_db;
-            next.stream_muted = muted;
-        }
-    }
-    next
-}
-
-fn rack_view(app: &mut L3oApp, ui: &mut egui::Ui) {
-    let buses = app.model.buses().to_vec();
-    if buses.is_empty() {
-        ui.label(app.t(keys::CONN_CONNECTING));
-        return;
-    }
-
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(app.t(keys::RACK_TITLE)).heading());
-        let mut selected = app.model.rack_bus;
-        egui::ComboBox::from_id_salt("rack_bus")
-            .selected_text(
-                buses
-                    .iter()
-                    .find(|b| b.id.0 == selected)
-                    .map(|b| b.name.clone())
-                    .unwrap_or_default(),
-            )
-            .show_ui(ui, |ui| {
-                for bus in &buses {
-                    ui.selectable_value(&mut selected, bus.id.0, bus.name.as_str());
+                let mut down = button(text(format!("↓ {}", self.t(keys::RACK_MOVE_DOWN))));
+                if !bus.chain_bypassed && index + 1 < count {
+                    down = down.on_press(Message::MoveEffect {
+                        from: index,
+                        to: index + 1,
+                    });
                 }
-            });
-        app.model.rack_bus = selected;
-    });
-
-    let Some(bus) = buses.iter().find(|b| b.id.0 == app.model.rack_bus).cloned() else {
-        return;
-    };
-
-    let mut chain_bypassed = bus.chain_bypassed;
-    if ui
-        .checkbox(&mut chain_bypassed, app.t(keys::RACK_BYPASS_CHAIN))
-        .changed()
-    {
-        app.send(Request::SetChainBypass {
-            id: bus.id.0,
-            bypassed: chain_bypassed,
-        });
-    }
-
-    if bus.effects.is_empty() {
-        ui.label(app.t(keys::RACK_EMPTY));
-        return;
-    }
-
-    let count = bus.effects.len();
-    for (index, spec) in bus.effects.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(effect_label(spec));
-            if ui
-                .add_enabled_ui(!chain_bypassed, |ui| {
-                    ui.small_button(format!("↑ {}", app.t(keys::RACK_MOVE_UP)))
-                })
-                .inner
-                .clicked()
-                && index > 0
-            {
-                reorder(app, &bus, index, index - 1);
+                content = content.push(
+                    row![text(effect_label(spec)), up, down]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                );
             }
-            if ui
-                .add_enabled_ui(!chain_bypassed, |ui| {
-                    ui.small_button(format!("↓ {}", app.t(keys::RACK_MOVE_DOWN)))
-                })
-                .inner
-                .clicked()
-                && index + 1 < count
-            {
-                reorder(app, &bus, index, index + 1);
-            }
-        });
+            content = content.push(button(self.t(keys::RACK_RESET)).on_press(Message::ResetChain));
+        }
+
+        content.into()
     }
 
-    if ui.button(app.t(keys::RACK_RESET)).clicked() {
-        app.send(Request::ResetChain { id: bus.id.0 });
+    fn presets_view(&self) -> Element<'_, Message> {
+        let mut content = column![text(self.t(keys::PRESETS_TITLE)).size(20).font(bold())]
+            .spacing(8)
+            .padding(8);
+
+        if self.model.presets.is_empty() {
+            content = content.push(text(self.t(keys::PRESETS_EMPTY)));
+        } else {
+            for name in &self.model.presets {
+                content = content.push(
+                    row![
+                        text(name.as_str()),
+                        button(self.t(keys::PRESETS_LOAD))
+                            .on_press(Message::LoadPreset(name.clone())),
+                        button(self.t(keys::PRESETS_DELETE))
+                            .on_press(Message::DeletePreset(name.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let draft_empty = self.model.preset_draft.trim().is_empty();
+        let mut save = button(self.t(keys::COMMON_SAVE));
+        if !draft_empty {
+            save = save.on_press(Message::SavePreset);
+        }
+
+        content
+            .push(rule::horizontal(1.0))
+            .push(
+                row![
+                    text(self.t(keys::PRESETS_SAVE)),
+                    text_input(
+                        self.t(keys::PRESETS_NAME_PLACEHOLDER),
+                        &self.model.preset_draft
+                    )
+                    .on_input(Message::PresetDraftChanged),
+                    save,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .into()
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let (Some(config), Some(draft)) = (&self.model.config, &self.settings) else {
+            return text(self.t(keys::CONN_CONNECTING)).into();
+        };
+
+        let language_options = vec![
+            Choice("en".to_string(), "English".to_string()),
+            Choice("es".to_string(), "Español".to_string()),
+        ];
+        let selected_language = language_options
+            .iter()
+            .find(|choice| choice.0 == draft.language)
+            .cloned();
+
+        let theme_options = vec![
+            Choice(
+                ConfigTheme::Dark,
+                self.t(keys::SETTINGS_THEME_DARK).to_string(),
+            ),
+            Choice(
+                ConfigTheme::Light,
+                self.t(keys::SETTINGS_THEME_LIGHT).to_string(),
+            ),
+        ];
+        let selected_theme = theme_options
+            .iter()
+            .find(|choice| choice.0 == draft.theme)
+            .cloned();
+
+        let block_options = vec![
+            Choice(128u32, "128".to_string()),
+            Choice(256u32, "256".to_string()),
+        ];
+        let selected_block = block_options
+            .iter()
+            .find(|choice| choice.0 == draft.block_frames)
+            .cloned();
+
+        let changed = draft.patch(config) != ConfigPatch::default();
+        let mut apply = button(self.t(keys::COMMON_APPLY));
+        if changed {
+            apply = apply.on_press(Message::ApplyConfig);
+        }
+
+        column![
+            text(self.t(keys::SETTINGS_TITLE)).size(20).font(bold()),
+            row![
+                text(self.t(keys::SETTINGS_LANGUAGE)),
+                pick_list(
+                    language_options,
+                    selected_language,
+                    |choice: Choice<String>| { Message::LanguageSelected(choice.0) }
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(self.t(keys::SETTINGS_THEME)),
+                pick_list(
+                    theme_options,
+                    selected_theme,
+                    |choice: Choice<ConfigTheme>| { Message::ThemeSelected(choice.0) }
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(self.t(keys::SETTINGS_BLOCK)),
+                pick_list(block_options, selected_block, |choice: Choice<u32>| {
+                    Message::BlockFramesSelected(choice.0)
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(self.t(keys::SETTINGS_BLOCK_NEXT_START)).size(11),
+            row![
+                text(self.t(keys::SETTINGS_OUTPUT_DEVICE)),
+                text_input(self.t(keys::SETTINGS_OUTPUT_DEFAULT), &draft.output_device)
+                    .on_input(Message::OutputDeviceChanged),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(self.t(keys::SETTINGS_SHORTCUT_PANIC)),
+                text_input("", &draft.panic_shortcut).on_input(Message::PanicShortcutChanged),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(self.t(keys::SETTINGS_SHORTCUT_HEAR)),
+                text_input("", &draft.hear_stream_shortcut)
+                    .on_input(Message::HearStreamShortcutChanged),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(self.t(keys::SETTINGS_SHORTCUT_HINT)).size(11),
+            apply,
+        ]
+        .spacing(8)
+        .padding(8)
+        .into()
     }
 }
 
-/// Sends a reorder that swaps `from` and `to` in the current chain.
-fn reorder(app: &L3oApp, bus: &Bus, from: usize, to: usize) {
-    let mut order: Vec<u16> = (0..bus.effects.len() as u16).collect();
-    order.swap(from, to);
-    app.send(Request::ReorderChain {
-        id: bus.id.0,
-        order,
-    });
+fn bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
+    }
+}
+
+/// Builds a preset from the live status snapshot (what Save stores).
+fn preset_from_status(status: &StatusReport) -> l3o_core::Preset {
+    l3o_core::Preset {
+        name: String::new(),
+        buses: status.buses.clone(),
+        master: status.master,
+    }
 }
 
 fn effect_label(spec: &EffectSpec) -> &'static str {
@@ -518,169 +980,6 @@ fn effect_label(spec: &EffectSpec) -> &'static str {
         EffectSpec::Gate { .. } => "Gate",
         EffectSpec::Limiter { .. } => "Limiter",
         EffectSpec::DeEsser { .. } => "De-esser",
-    }
-}
-
-fn presets_view(app: &mut L3oApp, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new(app.t(keys::PRESETS_TITLE)).heading());
-
-    if app.model.presets.is_empty() {
-        ui.label(app.t(keys::PRESETS_EMPTY));
-    } else {
-        for name in app.model.presets.clone() {
-            ui.horizontal(|ui| {
-                ui.label(&name);
-                if ui.button(app.t(keys::PRESETS_LOAD)).clicked() {
-                    app.send(Request::LoadPreset { name: name.clone() });
-                }
-                if ui.button(app.t(keys::PRESETS_DELETE)).clicked() {
-                    app.send(Request::RemovePreset { name: name.clone() });
-                }
-            });
-        }
-    }
-
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(app.t(keys::PRESETS_SAVE));
-        ui.text_edit_singleline(&mut app.model.preset_draft);
-        let name = app.model.preset_draft.trim().to_string();
-        if ui
-            .add_enabled(
-                !name.is_empty(),
-                egui::Button::new(app.t(keys::COMMON_SAVE)),
-            )
-            .clicked()
-        {
-            let Some(status) = app.model.status.clone() else {
-                return;
-            };
-            app.send(Request::SavePreset {
-                name: name.clone(),
-                preset: preset_from_status(&status),
-            });
-            app.model.preset_draft.clear();
-        }
-    });
-}
-
-/// Builds a preset from the live status snapshot (what Save stores).
-fn preset_from_status(status: &StatusReport) -> l3o_core::Preset {
-    l3o_core::Preset {
-        name: String::new(),
-        buses: status.buses.clone(),
-        master: status.master,
-    }
-}
-
-fn settings_view(app: &mut L3oApp, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new(app.t(keys::SETTINGS_TITLE)).heading());
-
-    let Some(config) = app.model.config.clone() else {
-        ui.label(app.t(keys::CONN_CONNECTING));
-        return;
-    };
-
-    let mut patch = ConfigPatch::default();
-
-    // Language.
-    let mut lang = config.language.clone();
-    egui::ComboBox::from_id_salt("language")
-        .selected_text(lang.clone())
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut lang, "en".to_string(), "English");
-            ui.selectable_value(&mut lang, "es".to_string(), "Español");
-        });
-    if lang != config.language {
-        patch.language = Some(lang);
-    }
-
-    // Theme.
-    let mut theme = config.theme;
-    egui::ComboBox::from_id_salt("theme")
-        .selected_text(match theme {
-            Theme::Dark => app.t(keys::SETTINGS_THEME_DARK),
-            Theme::Light => app.t(keys::SETTINGS_THEME_LIGHT),
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut theme, Theme::Dark, app.t(keys::SETTINGS_THEME_DARK));
-            ui.selectable_value(&mut theme, Theme::Light, app.t(keys::SETTINGS_THEME_LIGHT));
-        });
-    if theme != config.theme {
-        patch.theme = Some(theme);
-    }
-
-    // Block size (applies at next engine start).
-    let mut block = config.block_frames;
-    egui::ComboBox::from_id_salt("block")
-        .selected_text(block.to_string())
-        .show_ui(ui, |ui| {
-            for value in [128u32, 256] {
-                ui.selectable_value(&mut block, value, value.to_string());
-            }
-        });
-    if block != config.block_frames {
-        patch.block_frames = Some(block);
-    }
-    ui.small(app.t(keys::SETTINGS_BLOCK_NEXT_START));
-
-    // Output device (empty = system default).
-    ui.horizontal(|ui| {
-        ui.label(app.t(keys::SETTINGS_OUTPUT_DEVICE));
-        let mut device = config.output_device.clone().unwrap_or_default();
-        ui.text_edit_singleline(&mut device);
-        let trimmed = device.trim().to_string();
-        let next: Option<String> = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-        if next != config.output_device {
-            patch.output_device = Some(next);
-        }
-    });
-
-    // Shortcuts (registration arrives with tray/hotkey support; stored now).
-    ui.horizontal(|ui| {
-        ui.label(app.t(keys::SETTINGS_SHORTCUT_PANIC));
-        let mut panic_key = config.shortcuts.panic.clone().unwrap_or_default();
-        ui.text_edit_singleline(&mut panic_key);
-        let next = if panic_key.trim().is_empty() {
-            None
-        } else {
-            Some(panic_key.trim().to_string())
-        };
-        if next != config.shortcuts.panic {
-            patch.shortcuts = Some(l3o_daemon::config::Shortcuts {
-                panic: next,
-                ..config.shortcuts.clone()
-            });
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(app.t(keys::SETTINGS_SHORTCUT_HEAR));
-        let mut hear_key = config.shortcuts.hear_stream.clone().unwrap_or_default();
-        ui.text_edit_singleline(&mut hear_key);
-        let next = if hear_key.trim().is_empty() {
-            None
-        } else {
-            Some(hear_key.trim().to_string())
-        };
-        if next != config.shortcuts.hear_stream {
-            patch.shortcuts = Some(l3o_daemon::config::Shortcuts {
-                hear_stream: next,
-                ..config.shortcuts.clone()
-            });
-        }
-    });
-    ui.small(app.t(keys::SETTINGS_SHORTCUT_HINT));
-
-    let changed = patch != ConfigPatch::default();
-    if ui
-        .add_enabled(changed, egui::Button::new(app.t(keys::COMMON_APPLY)))
-        .clicked()
-    {
-        app.send(Request::SetConfig { patch });
     }
 }
 
@@ -737,5 +1036,37 @@ mod tests {
             assert!(!effect_label(spec).is_empty());
         }
         assert_eq!(specs.len(), 9);
+    }
+
+    #[test]
+    fn fader_normal_mapping_roundtrips() {
+        assert_eq!(gain_to_normal(FADER_MIN_DB), 0.0);
+        assert_eq!(gain_to_normal(FADER_MAX_DB), 1.0);
+        assert_eq!(normal_to_gain(0.0), FADER_MIN_DB);
+        assert_eq!(normal_to_gain(1.0), FADER_MAX_DB);
+        for gain in [-60.0, -24.0, -12.0, 0.0, 6.0, 12.0] {
+            let roundtrip = normal_to_gain(gain_to_normal(gain));
+            assert!((roundtrip - gain).abs() < 1e-4, "{gain} -> {roundtrip}");
+        }
+        // Out-of-range values clamp instead of panicking.
+        assert_eq!(normal_to_gain(2.0), FADER_MAX_DB);
+        assert_eq!(gain_to_normal(-120.0), 0.0);
+    }
+
+    #[test]
+    fn settings_draft_patch_only_carries_changes() {
+        let config = Config::default();
+        let draft = SettingsDraft::from(&config);
+        assert_eq!(draft.patch(&config), ConfigPatch::default());
+
+        let mut draft = SettingsDraft::from(&config);
+        draft.language = "es".into();
+        draft.output_device = "  usb-interface  ".into();
+        let patch = draft.patch(&config);
+        assert_eq!(patch.language.as_deref(), Some("es"));
+        assert_eq!(patch.output_device, Some(Some("usb-interface".to_string())));
+        assert_eq!(patch.theme, None);
+        assert_eq!(patch.block_frames, None);
+        assert_eq!(patch.shortcuts, None);
     }
 }

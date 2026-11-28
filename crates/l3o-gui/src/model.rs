@@ -1,5 +1,5 @@
-//! The GUI's view model: pure state plus transitions, with no egui and no
-//! sockets, so every behavior here is unit-testable. The eframe layer
+//! The GUI's view model: pure state plus transitions, with no GUI toolkit
+//! and no sockets, so every behavior here is unit-testable. The iced layer
 //! renders this state and forwards user intents as IPC requests; daemon
 //! responses and pushes come back as [`Event`]s.
 
@@ -40,8 +40,9 @@ pub enum Event {
 }
 
 /// Keyboard shortcuts for primary workflows (accessibility). The mapping is
-/// pure so it is unit-testable; the egui layer translates `Key` events into
-/// these and skips them while a text field has focus.
+/// pure so it is unit-testable; the iced layer translates keyboard events
+/// into these. iced only delivers key presses no widget consumed, so typing
+/// in a text field never triggers a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     Tab(Tab),

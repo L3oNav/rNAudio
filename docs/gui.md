@@ -1,33 +1,38 @@
 # GUI: accessibility, E2E strategy, and known limitations
 
-`l3o-gui` is a thin egui client over the daemon's local socket. The daemon
-owns the engine, so closing the GUI window — or the whole GUI process — never
-interrupts audio. This document records what P4.5 promises, how it is
+`l3o-gui` is a thin iced client over the daemon's local socket. The daemon
+owns the engine, so closing the GUI window — or the whole GUI process —
+never interrupts audio. This document records what P4.5 promises, how it is
 verified, and where the limits are.
 
 ## Accessibility
 
 Keyboard operability (works today, tested in `crates/l3o-gui/src/model.rs`):
 
-| Shortcut | Action |
-|---|---|
-| `1`–`4` | Switch Mixer / Rack / Presets / Settings |
-| `Ctrl+H` | Toggle "hear the stream" |
+| Shortcut | Action                                       |
+| -------- | -------------------------------------------- |
+| `1`–`4`  | Switch Mixer / Rack / Presets / Settings     |
+| `Ctrl+H` | Toggle "hear the stream"                     |
 | `Ctrl+P` | Toggle global panic (`Panic` / `PanicClear`) |
 
 All shortcuts are pure model transitions (`model::shortcut_for` /
-`GuiModel::apply_shortcut`) with unit tests. The egui layer suppresses them
-while a text field has focus, so typing in preset names or device fields
-never triggers audio actions. Everything reachable by shortcut is also
-reachable by pointer; tab order follows widget declaration order.
+`GuiModel::apply_shortcut`) with unit tests. The iced layer subscribes via
+`keyboard::listen()`, which only delivers key presses no widget consumed —
+so typing in preset names or device fields never triggers audio actions.
+Key-repeat events are ignored, so holding `Ctrl+P` cannot oscillate panic.
+Unlike the egui build, `Ctrl+H`/`Ctrl+P` still fire while a text field has
+focus (the widget does not consume them); they produce no text, so this is
+harmless and keeps the panic shortcut truly global. Everything reachable by
+shortcut is also reachable by pointer; tab order follows widget declaration
+order.
 
-Focus and contrast: egui renders a visible focus rectangle on the focused
-widget in both themes. The dark theme (default) uses egui's standard dark
-palette, which passes common contrast heuristics for large UI text; the
-light theme is egui's standard light palette. A formal WCAG contrast review
-of every control color is still an open QA task for the release checklist.
+Focus and contrast: iced renders a visible focus indicator on the focused
+widget in both themes. The dark theme (default) and light theme are iced's
+standard palettes, which pass common contrast heuristics for large UI text;
+a formal WCAG contrast review of every control color is still an open QA
+task for the release checklist.
 
-Screen readers: egui's native backend has no screen-reader accessibility
+Screen readers: iced's native backend has no screen-reader accessibility
 tree (no ATK/IA2/NSAccessibility bridge). Keyboard navigation works fully,
 but this GUI is not screen-reader operable on any platform today. That is a
 documented platform limitation of the chosen toolkit, not a bug; if screen
@@ -37,10 +42,11 @@ accessibility overlay or a second UI frontend — both are v2-scale decisions.
 ## Meters and frame rate
 
 Meter pushes arrive over the subscribed connection at up to 60 Hz (default
-30 Hz, capped by the daemon's `meter_push_rate_hz`). The egui layer repaints
-at most every 33 ms, so meters animate at ~30 fps by construction and never
-faster than the push rate — they cannot violate the audio callback budget
-because all metering data is produced outside the callback (atomic telemetry
+30 Hz, capped by the daemon's `meter_push_rate_hz`). iced renders
+event-driven: each meter push arrives as a subscription message and triggers
+exactly one re-render, so meters animate at the push rate by construction
+and never faster — they cannot violate the audio callback budget because
+all metering data is produced outside the callback (atomic telemetry
 reads). Verifying "30–60 fps on reference hardware without callback
 violations" is a hardware QA entry recorded in the release matrix, not a CI
 test: CI is headless and callback budgets are asserted separately by the
@@ -92,4 +98,4 @@ Recorded manually for the release matrix (cannot run in headless CI):
   an engine telemetry addition.
 - Tray icon and global hotkey registration are not implemented; shortcut
   bindings are stored in config but only in-app shortcuts work today.
-- Screen-reader support: none (egui platform limit, see above).
+- Screen-reader support: none (iced platform limit, see above).

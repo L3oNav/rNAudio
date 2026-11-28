@@ -1,9 +1,12 @@
 //! Background IPC plumbing: a request worker (one-shot connections, so the
 //! UI thread never blocks on the daemon) and a push reader with reconnect
-//! backoff. Both deliver [`Event`]s to the UI thread over a channel.
+//! backoff. Both deliver [`Event`]s to the UI thread over an async channel
+//! that the iced subscription consumes as a stream.
 
 use std::sync::mpsc;
 use std::time::Duration;
+
+use futures::channel::mpsc as event_mpsc;
 
 use l3o_daemon::client::Client;
 use l3o_daemon::ipc::{Request, ResultBody, ServerFrame, StatusReport};
@@ -16,7 +19,7 @@ pub struct Actor {
     /// Send a control request; the response arrives as an [`Event`].
     pub requests: mpsc::Sender<Request>,
     /// Daemon-initiated events (status, meters, connection loss).
-    pub events: mpsc::Receiver<Event>,
+    pub events: event_mpsc::UnboundedReceiver<Event>,
 }
 
 /// How long the push thread waits between reconnect attempts.
@@ -25,7 +28,7 @@ const METER_RATE_HZ: u32 = 30;
 
 pub fn spawn() -> Actor {
     let (request_tx, request_rx) = mpsc::channel::<Request>();
-    let (event_tx, event_rx) = mpsc::channel::<Event>();
+    let (event_tx, event_rx) = event_mpsc::unbounded::<Event>();
 
     std::thread::spawn({
         let events = event_tx.clone();
@@ -42,7 +45,7 @@ pub fn spawn() -> Actor {
     }
 }
 
-fn request_worker(rx: mpsc::Receiver<Request>, events: mpsc::Sender<Event>) {
+fn request_worker(rx: mpsc::Receiver<Request>, events: event_mpsc::UnboundedSender<Event>) {
     while let Ok(request) = rx.recv() {
         let socket = server::socket_path();
         let frame = l3o_daemon::ipc::RequestFrame {
@@ -54,26 +57,26 @@ fn request_worker(rx: mpsc::Receiver<Request>, events: mpsc::Sender<Event>) {
             Ok(response) => {
                 if response.ok {
                     if let Some(status) = response.status {
-                        let _ = events.send(Event::Status(status));
+                        let _ = events.unbounded_send(Event::Status(status));
                     }
                     match response.result {
                         Some(ResultBody::PresetList { names }) => {
-                            let _ = events.send(Event::PresetNames(names));
+                            let _ = events.unbounded_send(Event::PresetNames(names));
                         }
                         Some(ResultBody::Config { config }) => {
-                            let _ = events.send(Event::ConfigLoaded(config));
+                            let _ = events.unbounded_send(Event::ConfigLoaded(config));
                         }
                         None => {}
                     }
                 } else if let Some(error) = response.error {
-                    let _ = events.send(Event::RequestFailed(error));
+                    let _ = events.unbounded_send(Event::RequestFailed(error));
                 }
             }
             Err(ClientError::Connect(_)) => {
                 // The daemon is gone; the push worker reports ConnectionLost.
             }
             Err(_) => {
-                let _ = events.send(Event::RequestFailed(l3o_daemon::ipc::ErrorReport {
+                let _ = events.unbounded_send(Event::RequestFailed(l3o_daemon::ipc::ErrorReport {
                     code: l3o_daemon::ipc::ErrorCode::Internal,
                     message: "ipc error".into(),
                 }));
@@ -82,13 +85,13 @@ fn request_worker(rx: mpsc::Receiver<Request>, events: mpsc::Sender<Event>) {
     }
 }
 
-fn push_worker(events: mpsc::Sender<Event>) {
+fn push_worker(events: event_mpsc::UnboundedSender<Event>) {
     let mut backoff = Duration::from_millis(250);
     loop {
         match connect_and_stream(&events) {
             Ok(()) => backoff = Duration::from_millis(250),
             Err(()) => {
-                let _ = events.send(Event::ConnectionLost);
+                let _ = events.unbounded_send(Event::ConnectionLost);
             }
         }
         std::thread::sleep(backoff);
@@ -98,11 +101,11 @@ fn push_worker(events: mpsc::Sender<Event>) {
 
 /// One subscribed connection lifecycle: sync state, subscribe, forward
 /// frames until the daemon goes away.
-fn connect_and_stream(events: &mpsc::Sender<Event>) -> Result<(), ()> {
+fn connect_and_stream(events: &event_mpsc::UnboundedSender<Event>) -> Result<(), ()> {
     let mut client = Client::connect().map_err(|_| ())?;
 
     let status = fetch_status(&mut client)?;
-    let _ = events.send(Event::Connected(status));
+    let _ = events.unbounded_send(Event::Connected(status));
 
     let response = client
         .request(Request::Subscribe {
@@ -120,15 +123,15 @@ fn connect_and_stream(events: &mpsc::Sender<Event>) -> Result<(), ()> {
     loop {
         match client.next_frame() {
             Ok(ServerFrame::Push(push)) => {
-                let _ = events.send(Event::Push(push.push));
+                let _ = events.unbounded_send(Event::Push(push.push));
             }
             Ok(ServerFrame::Response(response)) => {
                 if response.ok {
                     if let Some(status) = response.status {
-                        let _ = events.send(Event::Status(status));
+                        let _ = events.unbounded_send(Event::Status(status));
                     }
                 } else if let Some(error) = response.error {
-                    let _ = events.send(Event::RequestFailed(error));
+                    let _ = events.unbounded_send(Event::RequestFailed(error));
                 }
             }
             Err(_) => return Err(()),

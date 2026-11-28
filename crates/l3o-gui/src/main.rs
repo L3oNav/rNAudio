@@ -1,8 +1,11 @@
-//! `l3o-gui` — the L3O Audio desktop GUI. A thin egui client over the
+//! `l3o-gui` — the L3O Audio desktop GUI. A thin iced client over the
 //! daemon's local socket: closing the window never touches audio, because
 //! the engine lives in `l3od`.
 
 use std::process::ExitCode;
+
+use l3o_gui::app::L3oApp;
+use l3o_gui::i18n::{self, keys};
 
 fn main() -> ExitCode {
     let filter = if std::env::args().any(|a| a == "--verbose") {
@@ -17,19 +20,13 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let actor = l3o_gui::actor::spawn();
-    let app = l3o_gui::app::L3oApp::new(actor);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(l3o_gui::i18n::t("en", l3o_gui::i18n::keys::APP_TITLE))
-            .with_inner_size([960.0, 600.0]),
-        ..Default::default()
-    };
-    match eframe::run_native(
-        l3o_gui::i18n::t("en", l3o_gui::i18n::keys::APP_TITLE),
-        options,
-        Box::new(|_cc| Ok(Box::new(app))),
-    ) {
+    match iced::application(L3oApp::new, L3oApp::update, L3oApp::view)
+        .title(i18n::t("en", keys::APP_TITLE))
+        .window_size((960u32, 600u32))
+        .subscription(L3oApp::subscription)
+        .theme(L3oApp::theme)
+        .run()
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: GUI exited abnormally: {err}");

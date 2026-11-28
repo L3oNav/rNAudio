@@ -9,13 +9,13 @@ name = "l3o-gui"
 path = "src/main.rs"
 
 [dependencies]
-egui = "0.31"
-eframe = { version = "0.31", default-features = false, features = [
-  "default_fonts",
-  "glow",
-  "wayland",
-  "x11",
+# image-without-codecs: iced_audio's VSlider requires image::Renderer on the
+# renderer, which is feature-gated in both iced backends.
+iced = { version = "0.14", features = ["image-without-codecs"] }
+iced_audio = { version = "0.17", default-features = false, features = [
+  "v_slider",
 ] }
+futures = "0.3"
 l3o-core = { path = "../l3o-core" }
 l3o-daemon = { path = "../l3o-daemon" }
 l3o-io = { path = "../l3o-io" }

@@ -26,7 +26,7 @@
             ] ++ lib.optionals stdenv.hostPlatform.isLinux [
               pipewire
               alsa-lib
-              # egui/eframe native (winit + glow) link-time dependencies
+              # iced native (winit + wgpu) link-time and runtime dependencies
               xorg.libX11
               xorg.libXcursor
               xorg.libXi
@@ -35,6 +35,7 @@
               libxkbcommon
               wayland
               libglvnd
+              vulkan-loader
             ];
 
             shellHook = ''
