@@ -5,6 +5,10 @@ the decisions required before Phase 3 implementation (plan gate 3): rule
 precedence, clean-shutdown/crash restoration, ownership, and session-manager
 coexistence.
 
+The step-by-step implementation plan that completes the Sonar topology
+(virtual microphone, audience mix delivery, `System` opt-in, app rules) lives
+in [`plan-sonar-routing.md`](plan-sonar-routing.md).
+
 ## Status
 
 - **Done**: `l3od` creates the seven owned sinks at startup (`L3O Game`,
@@ -32,7 +36,9 @@ coexistence.
   swallowing every unrouted app. Consequence worth knowing: because `System`
   captures every application stream that is not the daemon's own, an app that
   _is_ routed into `L3O Game` is heard on both bus 0 and bus 5. Excluding just
-  the routed streams needs the app-rules work below.
+  the routed streams needs the app-rules work below; until then, Phase 3 of
+  [`plan-sonar-routing.md`](plan-sonar-routing.md) makes `System` opt-in
+  (default off), which removes the duplication for the normal layout.
 
 ## Topology
 

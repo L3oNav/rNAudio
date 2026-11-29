@@ -5,6 +5,16 @@ owns the engine, so closing the GUI window — or the whole GUI process —
 never interrupts audio. This document records what P4.5 promises, how it is
 verified, and where the limits are.
 
+## Mixer layout
+
+The mixer body is specified in [`plan-sonar-routing.md`](plan-sonar-routing.md),
+section _Phase 0 — Mixer body: six channel strips_: six equal-width columns
+(`MASTER | GAME | CHAT | MEDIA | AUX | MIC`), each with a header
+(glyph, accent-colored name, gear), a truncated device label, a full-height
+fader and a footer mute button. Per-channel sends, output routing and effects
+live in the gear's channel panel; the `System` channel only appears when the
+catch-all capture is enabled.
+
 ## Process model
 
 Opening the app is enough to have a working mixer:
