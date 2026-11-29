@@ -13,6 +13,7 @@ use pipewire as pw;
 use pw::types::ObjectType;
 
 use crate::nodes::{BusTarget, NodeInfo, SinkInfo, SinkState};
+use crate::registry::MediaRegistry;
 use crate::tags;
 use crate::{ALL_TARGETS, PwError};
 
@@ -37,6 +38,20 @@ enum Command {
     /// Test-only: an untagged sink with a colliding name.
     ForeignSink {
         name: String,
+        reply: std_mpsc::Sender<Result<(), PwError>>,
+    },
+    /// Starts (or re-points) the `L3O Stream` playback tap.
+    StreamOut {
+        consumer: rtrb::Consumer<f32>,
+        reply: std_mpsc::Sender<Result<(), PwError>>,
+    },
+    /// Starts (or re-points) the `L3O Microphone` virtual source.
+    MicOut {
+        consumer: rtrb::Consumer<f32>,
+        reply: std_mpsc::Sender<Result<(), PwError>>,
+    },
+    /// Removes the virtual microphone.
+    MicOff {
         reply: std_mpsc::Sender<Result<(), PwError>>,
     },
     Shutdown,
@@ -146,6 +161,24 @@ impl PwSession {
         self.request(|reply| Command::ListPorts { reply })
     }
 
+    /// Feeds the engine's Stream mix into the `L3O Stream` sink.
+    ///
+    /// The stream is created on the first call and reused afterwards; later
+    /// calls just swap the ring, which is how engine restarts stay cheap.
+    pub fn stream_out(&self, consumer: rtrb::Consumer<f32>) -> Result<(), PwError> {
+        self.request(|reply| Command::StreamOut { consumer, reply })
+    }
+
+    /// Exposes the processed mic as the `L3O Microphone` input device.
+    pub fn mic_out(&self, consumer: rtrb::Consumer<f32>) -> Result<(), PwError> {
+        self.request(|reply| Command::MicOut { consumer, reply })
+    }
+
+    /// Removes the virtual microphone (the node disappears from the mixer).
+    pub fn mic_off(&self) -> Result<(), PwError> {
+        self.request(|reply| Command::MicOff { reply })
+    }
+
     /// Test-only: creates a sink with a name that looks like ours but carries
     /// no `l3o.*` tags, so suite cleanup can prove it never touches foreign
     /// nodes. Public only because integration tests live outside the crate.
@@ -237,6 +270,10 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
     let staged: Rc<RefCell<Vec<Command>>> = Rc::new(RefCell::new(Vec::new()));
     // Test-only foreign nodes: the creation proxy must stay alive.
     let foreign_keepalive: Rc<RefCell<Vec<pw::node::Node>>> = Rc::new(RefCell::new(Vec::new()));
+    // The engine hands us the ring ends; the streams below drain them.
+    let media = MediaRegistry::default();
+    let mut stream_out: Option<TapStream> = None;
+    let mut mic_out: Option<TapStream> = None;
     let _attached = pw_rx.attach(mainloop.loop_(), {
         let staged = staged.clone();
         let mainloop = mainloop.clone();
@@ -275,6 +312,27 @@ fn thread_main(ready: std_mpsc::Sender<Result<(), PwError>>, rx: std_mpsc::Recei
                         let _ = roundtrip(&mainloop, &core);
                     });
                     let _ = reply.send(result);
+                }
+                Command::StreamOut { consumer, reply } => {
+                    let result = ensure_stream_out(
+                        &mainloop,
+                        &core,
+                        &cache,
+                        &media,
+                        &mut stream_out,
+                        consumer,
+                    );
+                    let _ = reply.send(result);
+                }
+                Command::MicOut { consumer, reply } => {
+                    let result =
+                        ensure_mic_out(&mainloop, &core, &cache, &media, &mut mic_out, consumer);
+                    let _ = reply.send(result);
+                }
+                Command::MicOff { reply } => {
+                    mic_out = None;
+                    media.clear_mic();
+                    let _ = reply.send(Ok(()));
                 }
             }
         }
@@ -550,6 +608,275 @@ fn destroy_owned(core: &pw::core::CoreRc, cache: &RegistryCache, id: u32) -> Res
         .ok_or_else(|| PwError::Operation(format!("node {id} is not bound")))?;
     core.destroy_object(proxy).map_err(op)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Producing streams: the audience mix and the virtual microphone.
+// ---------------------------------------------------------------------------
+
+/// Which ring a tap stream drains.
+#[derive(Clone, Copy)]
+enum Tap {
+    Stream,
+    Mic,
+}
+
+/// Stream user data. `staging` is preallocated so the PipeWire callback never
+/// allocates; a buffer bigger than it is announced as silence.
+struct TapData {
+    tap: Tap,
+    media: MediaRegistry,
+    staging: Vec<f32>,
+}
+
+/// A producing stream plus its listener: dropping it removes the node and
+/// the links it owns.
+struct TapStream {
+    _stream: pw::stream::StreamRc,
+    _listener: pw::stream::StreamListener<TapData>,
+    _links: Vec<pw::link::Link>,
+}
+
+/// Creates the `L3O Stream` playback (once) and re-points its ring.
+fn ensure_stream_out(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    cache: &RegistryCache,
+    media: &MediaRegistry,
+    slot: &mut Option<TapStream>,
+    consumer: rtrb::Consumer<f32>,
+) -> Result<(), PwError> {
+    if slot.is_none() {
+        roundtrip(mainloop, core)?;
+        let sink = cache
+            .infos()
+            .into_iter()
+            .find(|n| n.name == crate::sink_name(BusTarget::Stream))
+            .map(|n| n.id)
+            .ok_or(PwError::NodeLost)?;
+        let props = pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::NODE_NAME => "L3O Stream Out",
+            "target.object" => sink.to_string(),
+        };
+        *slot = Some(create_tap_stream(
+            mainloop,
+            core,
+            cache,
+            "L3O Stream Out",
+            props,
+            media.clone(),
+            Tap::Stream,
+            Some(sink),
+        )?);
+    }
+    media.register_stream(consumer);
+    Ok(())
+}
+
+/// Creates the `L3O Microphone` virtual source (once) and re-points its ring.
+fn ensure_mic_out(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    cache: &RegistryCache,
+    media: &MediaRegistry,
+    slot: &mut Option<TapStream>,
+    consumer: rtrb::Consumer<f32>,
+) -> Result<(), PwError> {
+    if slot.is_none() {
+        let props = pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Communication",
+            *pw::keys::MEDIA_CLASS => "Audio/Source",
+            *pw::keys::NODE_NAME => "L3O Microphone",
+            *pw::keys::NODE_DESCRIPTION => "L3O Microphone",
+        };
+        // No autoconnect: this is a source apps link to, not a playback.
+        *slot = Some(create_tap_stream(
+            mainloop,
+            core,
+            cache,
+            "L3O Microphone",
+            props,
+            media.clone(),
+            Tap::Mic,
+            None,
+        )?);
+    }
+    media.register_mic(consumer);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_tap_stream(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    cache: &RegistryCache,
+    name: &str,
+    props: pw::properties::PropertiesBox,
+    media: MediaRegistry,
+    tap: Tap,
+    sink: Option<u32>,
+) -> Result<TapStream, PwError> {
+    let stream = pw::stream::StreamRc::new(core.clone(), name, props).map_err(op)?;
+    let data = TapData {
+        tap,
+        media,
+        staging: vec![0.0; 65_536],
+    };
+    let listener = stream
+        .add_local_listener_with_user_data(data)
+        .process(|stream, data| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            // Frames this cycle wants; `data()` below exposes the capacity.
+            let requested = buffer.requested() as usize;
+            let datas = buffer.datas_mut();
+            let Some(spa_data) = datas.first_mut() else {
+                return;
+            };
+            let Some(raw) = spa_data.data() else {
+                return;
+            };
+            let cap_frames = raw.len() / 8;
+            let frames = if requested > 0 {
+                requested.min(cap_frames)
+            } else {
+                cap_frames
+            };
+            if frames == 0 {
+                return;
+            }
+            let want = frames * 2;
+            // Too big for the staging buffer: announce silence rather than
+            // allocate on the realtime thread.
+            let written = if want <= data.staging.len() {
+                let written = match data.tap {
+                    Tap::Stream => data.media.pop_stream(&mut data.staging[..want]),
+                    Tap::Mic => data.media.pop_mic(&mut data.staging[..want]),
+                };
+                for (i, sample) in data.staging[..written].iter().enumerate() {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&sample.to_le_bytes());
+                }
+                written
+            } else {
+                0
+            };
+            for byte in raw[written * 4..want * 4].chunks_exact_mut(4) {
+                byte.copy_from_slice(&0.0f32.to_le_bytes());
+            }
+            let chunk = spa_data.chunk_mut();
+            *chunk.offset_mut() = 0;
+            *chunk.stride_mut() = 8;
+            *chunk.size_mut() = (want * 4) as u32;
+        })
+        .register()
+        .map_err(op)?;
+
+    let format = audio_format_param()?;
+    let pod = pw::spa::pod::Pod::from_bytes(&format)
+        .ok_or_else(|| PwError::Operation("audio format pod".into()))?;
+    let mut params = [pod];
+    // No AUTOCONNECT: the session manager would pick the default sink (the
+    // speakers) instead of `L3O Stream`. Links are made explicitly below,
+    // matching the rest of `l3o-pw`.
+    stream
+        .connect(
+            pw::spa::utils::Direction::Output,
+            None,
+            pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(op)?;
+
+    let links = match sink {
+        Some(sink) => link_to_sink(mainloop, core, cache, name, sink)?,
+        None => Vec::new(),
+    };
+
+    Ok(TapStream {
+        _stream: stream,
+        _listener: listener,
+        _links: links,
+    })
+}
+
+/// Links a freshly connected producing stream into `sink_id`'s input ports.
+///
+/// Both sides are stereo, so ports are paired by id. Bounded wait: the
+/// stream's node and ports appear asynchronously after `connect`.
+fn link_to_sink(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    cache: &RegistryCache,
+    stream_name: &str,
+    sink_id: u32,
+) -> Result<Vec<pw::link::Link>, PwError> {
+    for _ in 0..40 {
+        roundtrip(mainloop, core)?;
+        let stream_id = cache
+            .infos()
+            .into_iter()
+            .find(|n| n.name == stream_name)
+            .map(|n| n.id);
+        let ports = cache.port_infos();
+        let mut outs: Vec<u32> = ports
+            .iter()
+            .filter(|p| Some(p.node_id) == stream_id && p.direction == PortDirection::Out)
+            .map(|p| p.id)
+            .collect();
+        let mut ins: Vec<u32> = ports
+            .iter()
+            .filter(|p| p.node_id == sink_id && p.direction == PortDirection::In)
+            .map(|p| p.id)
+            .collect();
+        if outs.len() >= 2 && ins.len() >= 2 {
+            outs.sort_unstable();
+            ins.sort_unstable();
+            let mut links = Vec::new();
+            for (output, input) in outs.into_iter().zip(ins) {
+                let props = pw::properties::properties! {
+                    "link.output.port" => output.to_string(),
+                    "link.input.port" => input.to_string(),
+                };
+                links.push(
+                    core.create_object::<pw::link::Link>("link-factory", &props)
+                        .map_err(op)?,
+                );
+            }
+            roundtrip(mainloop, core)?;
+            return Ok(links);
+        }
+        mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+    }
+    Err(PwError::NodeLost)
+}
+
+/// 48 kHz stereo f32, the engine's canonical format.
+fn audio_format_param() -> Result<Vec<u8>, PwError> {
+    let mut info = pw::spa::param::audio::AudioInfoRaw::new();
+    info.set_format(pw::spa::param::audio::AudioFormat::F32LE);
+    info.set_rate(l3o_core::CANONICAL_SAMPLE_RATE);
+    info.set_channels(2);
+    let object = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: pw::spa::param::ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    let bytes = pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &pw::spa::pod::Value::Object(object),
+    )
+    .map_err(|e| PwError::Operation(format!("format pod: {e:?}")))?
+    .0
+    .into_inner();
+    Ok(bytes)
 }
 
 fn list_nodes(

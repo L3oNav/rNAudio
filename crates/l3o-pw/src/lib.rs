@@ -10,9 +10,11 @@
 use thiserror::Error;
 
 pub mod nodes;
+mod registry;
 pub mod session;
 
 pub use nodes::{BusTarget, NodeInfo, SinkInfo, SinkState};
+pub use registry::MediaRegistry;
 pub use session::{PortDirection, PortInfo, PwSession};
 
 /// Errors from the PipeWire layer. `Unavailable` is the expected state on

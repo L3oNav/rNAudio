@@ -91,6 +91,11 @@ impl Drop for DeviceRun {
 ///   device gets its own cpal stream, fed from the Monitor callback.
 /// - `sink_captures`: buses fed from the monitor of an L3O PipeWire sink
 ///   (`L3O Game`, …). Empty when the daemon could not create the sinks.
+/// - `system_capture`: opt-in catch-all loopback on bus 5. Off by default
+///   because it re-captures apps that are already routed into an L3O sink.
+/// - `taps`: ring ends for the audience mix and the processed mic; the
+///   daemon feeds them to the `L3O Stream` / `L3O Microphone` devices.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     mic_device: Option<String>,
     system_device: Option<String>,
@@ -99,6 +104,8 @@ pub fn start(
     sink_captures: Vec<(BusId, String)>,
     engine: Engine,
     block_frames: usize,
+    system_capture: bool,
+    taps: crate::graph::Taps,
 ) -> Result<DeviceRun, IoError> {
     let host = cpal::default_host();
     let device = match &output_device {
@@ -151,6 +158,7 @@ pub fn start(
     let mut graph = RenderGraph::new(engine, block_frames, device_rate, device_channels, 8192)
         .map_err(|err| IoError::UnsupportedFormat(err.to_string()))?;
     graph.set_direct_outputs(direct_routing, direct_feeds);
+    graph.set_taps(taps);
     let engine_latency_ms = graph.engine_latency_ms();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -177,7 +185,9 @@ pub fn start(
             Err(err) => tracing::warn!(%err, bus = 4, "cannot capture the microphone"),
         }
     }
-    if let Ok(stream) = open(system_device, flexaudio::SourceKind::SystemLoopback, true) {
+    if system_capture
+        && let Ok(stream) = open(system_device, flexaudio::SourceKind::SystemLoopback, true)
+    {
         match attach_polled_source(stream, &mut graph, BusId(5), &stop) {
             Ok(handle) => pollers.push(handle),
             Err(err) => tracing::warn!(%err, bus = 5, "cannot capture the system output"),

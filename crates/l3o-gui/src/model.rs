@@ -79,6 +79,13 @@ pub fn shortcut_for(key: &str, ctrl: bool) -> Option<Shortcut> {
 /// daemon started later still snaps the UI back to connected.
 pub const MAX_CONNECT_ATTEMPTS: u32 = 3;
 
+/// Which channel strip the settings panel is editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Master,
+    Bus(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct GuiModel {
     pub conn: ConnState,
@@ -92,6 +99,8 @@ pub struct GuiModel {
     pub tab: Tab,
     /// Bus selected in the rack view.
     pub rack_bus: u32,
+    /// Channel whose settings panel is open, if any.
+    pub channel_panel: Option<Channel>,
     /// Last error, shown as a banner until dismissed.
     pub banner: Option<String>,
     /// Draft text for "save preset as".
@@ -109,6 +118,7 @@ impl Default for GuiModel {
             lang: "en".to_string(),
             tab: Tab::Mixer,
             rack_bus: 4, // Mic carries the MVP chain by default.
+            channel_panel: None,
             banner: None,
             preset_draft: String::new(),
         }
@@ -192,6 +202,19 @@ impl GuiModel {
             .as_ref()
             .map(|s| s.buses.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Buses shown as mixer strips. `System` is a catch-all that duplicates
+    /// apps already routed into a bus, so it stays hidden unless enabled.
+    pub fn mixer_buses(&self) -> Vec<&Bus> {
+        let system = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.system_capture);
+        self.buses()
+            .iter()
+            .filter(|bus| system || bus.id.0 != 5)
+            .collect()
     }
 
     pub fn bus(&self, id: u32) -> Option<&Bus> {
@@ -443,6 +466,20 @@ mod tests {
         model.apply(Event::Status(status));
         let request = model.apply_shortcut(Shortcut::TogglePanic).unwrap();
         assert!(matches!(request, l3o_daemon::ipc::Request::PanicClear));
+    }
+
+    #[test]
+    fn system_channel_is_hidden_until_enabled() {
+        let mut model = GuiModel::default();
+        model.apply(Event::Connected(status_with_gain(0, 0.0)));
+        assert_eq!(model.mixer_buses().len(), 5, "master layout has no System");
+        assert!(model.mixer_buses().iter().all(|bus| bus.id.0 != 5));
+
+        model.config = Some(Config {
+            system_capture: true,
+            ..Config::default()
+        });
+        assert!(model.mixer_buses().iter().any(|bus| bus.id.0 == 5));
     }
 
     #[test]

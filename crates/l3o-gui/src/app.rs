@@ -14,12 +14,16 @@ use futures::stream::{self, BoxStream};
 
 use iced::keyboard::{self, Key};
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable,
-    slider, text, text_input,
+    Space, button, checkbox, column, container, pick_list, row, rule, scrollable, slider, svg,
+    text, text_input,
 };
-use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme};
+use iced::{Alignment, Border, Color, Element, Font, Length, Subscription, Task, Theme};
 
 use iced_audio::VSlider;
+use iced_audio::style::v_slider::{
+    Appearance as FaderAppearance, ClassicAppearance, ClassicHandle, ClassicRail,
+    StyleSheet as FaderStyleSheet,
+};
 use iced_audio::virtual_slider::Gesture;
 
 use l3o_core::{Bus, EffectSpec, Master, MixId, Send};
@@ -28,7 +32,7 @@ use l3o_daemon::ipc::{EngineState, Request, StatusReport};
 
 use crate::actor::DaemonStart;
 use crate::i18n::{self, keys};
-use crate::model::{ConnState, Event, GuiModel, Tab, shortcut_for};
+use crate::model::{Channel, ConnState, Event, GuiModel, Tab, shortcut_for};
 
 /// Minimum interval between gain requests while a control is dragged. The
 /// final value is always sent when the gesture ends.
@@ -57,6 +61,166 @@ fn gain_to_normal(gain_db: f32) -> f32 {
 
 fn normal_to_gain(normal: f32) -> f32 {
     FADER_MIN_DB + normal.clamp(0.0, 1.0) * (FADER_MAX_DB - FADER_MIN_DB)
+}
+
+// ---------------------------------------------------------------------------
+// Mixer body styling and icons.
+// ---------------------------------------------------------------------------
+
+mod icons {
+    pub const SLIDERS: &[u8] = include_bytes!("../assets/icons/sliders.svg");
+    pub const GAMEPAD: &[u8] = include_bytes!("../assets/icons/gamepad.svg");
+    pub const CHAT: &[u8] = include_bytes!("../assets/icons/chat.svg");
+    pub const MEDIA: &[u8] = include_bytes!("../assets/icons/media.svg");
+    pub const PEN: &[u8] = include_bytes!("../assets/icons/pen.svg");
+    pub const MIC: &[u8] = include_bytes!("../assets/icons/mic.svg");
+    pub const SPEAKER: &[u8] = include_bytes!("../assets/icons/speaker.svg");
+    pub const SPEAKER_MUTED: &[u8] = include_bytes!("../assets/icons/speaker-muted.svg");
+    pub const GEAR: &[u8] = include_bytes!("../assets/icons/gear.svg");
+}
+
+const ACCENT_MASTER: Color = Color {
+    r: 0.90,
+    g: 0.90,
+    b: 0.92,
+    a: 1.0,
+};
+const ACCENT_MUTED: Color = Color {
+    r: 1.0,
+    g: 0.42,
+    b: 0.51,
+    a: 0.9,
+};
+const TEXT_DIM: Color = Color {
+    r: 0.54,
+    g: 0.54,
+    b: 0.56,
+    a: 1.0,
+};
+const TRACK_IDLE: Color = Color {
+    r: 0.25,
+    g: 0.25,
+    b: 0.27,
+    a: 1.0,
+};
+const HANDLE: Color = Color {
+    r: 0.95,
+    g: 0.95,
+    b: 0.96,
+    a: 1.0,
+};
+
+fn accent(id: u32) -> Color {
+    match id {
+        0 => Color::from_rgb8(0x5b, 0x8d, 0xef),
+        1 => Color::from_rgb8(0x9b, 0x6d, 0xff),
+        2 => Color::from_rgb8(0xff, 0x9d, 0x4d),
+        3 => Color::from_rgb8(0x3f, 0xd0, 0xc9),
+        4 => Color::from_rgb8(0xff, 0x6b, 0x81),
+        _ => ACCENT_MASTER,
+    }
+}
+
+fn icon_for(id: u32) -> &'static [u8] {
+    match id {
+        0 => icons::GAMEPAD,
+        1 => icons::CHAT,
+        2 => icons::MEDIA,
+        3 => icons::PEN,
+        4 => icons::MIC,
+        _ => icons::SLIDERS,
+    }
+}
+
+fn icon<'a>(bytes: &'static [u8], color: Color) -> Element<'a, Message> {
+    svg(svg::Handle::from_memory(bytes))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .style(move |_theme: &Theme, _status| svg::Style { color: Some(color) })
+        .into()
+}
+
+/// Clips a device label so a long name never widens the column.
+fn truncate(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        let mut clipped: String = value.chars().take(max.saturating_sub(1)).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+fn strip_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.weak.color.into()),
+        border: Border {
+            color: palette.background.strong.color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn icon_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hovered.then(|| palette.background.strong.color.into()),
+        text_color: palette.background.base.text,
+        border: Border {
+            color: palette.background.strong.color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Fader look: 4 px two-tone rail centred in the 24 px hit area, with a
+/// rounded handle that takes the channel accent when muted.
+struct FaderStyle {
+    accent: Color,
+    muted: bool,
+}
+
+impl FaderStyle {
+    fn appearance(&self, hovered: bool) -> FaderAppearance {
+        FaderAppearance::Classic(ClassicAppearance {
+            rail: ClassicRail {
+                rail_colors: (TRACK_IDLE, TRACK_IDLE),
+                rail_widths: (2.0, 2.0),
+                rail_padding: 0.0,
+            },
+            handle: ClassicHandle {
+                color: if self.muted { self.accent } else { HANDLE },
+                height: if hovered { 12 } else { 10 },
+                notch_width: 0.0,
+                notch_color: Color::TRANSPARENT,
+                border_radius: 2.0,
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        })
+    }
+}
+
+impl FaderStyleSheet for FaderStyle {
+    type Style = Theme;
+
+    fn idle(&self, _style: &Self::Style) -> FaderAppearance {
+        self.appearance(false)
+    }
+
+    fn hovered(&self, _style: &Self::Style) -> FaderAppearance {
+        self.appearance(true)
+    }
+
+    fn gesturing(&self, _style: &Self::Style) -> FaderAppearance {
+        self.appearance(true)
+    }
 }
 
 /// The actor's event receiver behind a shared slot, so the fn-pointer
@@ -183,6 +347,15 @@ pub enum Message {
         id: u32,
         muted: bool,
     },
+    /// Open (or close) the settings panel for one channel strip.
+    ChannelSettings(Channel),
+    CloseChannelPanel,
+    /// Immediately patch the catch-all capture flag (restarts a running engine).
+    /// Open the effect rack for one bus (channel panel shortcut).
+    OpenRack(u32),
+    SystemCaptureToggled(bool),
+    /// Immediately patch the virtual-microphone flag.
+    MicOutputToggled(bool),
     SendToggled {
         id: u32,
         mix: MixId,
@@ -356,6 +529,26 @@ impl L3oApp {
                     .unwrap_or(0.0);
                 self.send(Request::SetBusGain { id, gain_db, muted });
             }
+            Message::ChannelSettings(channel) => {
+                self.model.channel_panel = if self.model.channel_panel == Some(channel) {
+                    None
+                } else {
+                    Some(channel)
+                };
+            }
+            Message::CloseChannelPanel => self.model.channel_panel = None,
+            Message::SystemCaptureToggled(enabled) => self.send(Request::SetConfig {
+                patch: ConfigPatch {
+                    system_capture: Some(enabled),
+                    ..Default::default()
+                },
+            }),
+            Message::MicOutputToggled(enabled) => self.send(Request::SetConfig {
+                patch: ConfigPatch {
+                    mic_output: Some(enabled),
+                    ..Default::default()
+                },
+            }),
             Message::SendToggled { id, mix, enabled } => {
                 let gain_db = self
                     .drag
@@ -399,6 +592,11 @@ impl L3oApp {
                 self.send(Request::SetMaster { master: next });
             }
             Message::RackBusSelected(id) => self.model.rack_bus = id,
+            Message::OpenRack(id) => {
+                self.model.rack_bus = id;
+                self.model.tab = Tab::Rack;
+                self.model.channel_panel = None;
+            }
             Message::ChainBypassToggled(bypassed) => {
                 self.send(Request::SetChainBypass {
                     id: self.model.rack_bus,
@@ -763,10 +961,7 @@ impl L3oApp {
             .into();
         }
         match self.model.tab {
-            Tab::Mixer => scrollable(self.mixer_view())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            Tab::Mixer => self.mixer_view(),
             Tab::Rack => scrollable(self.rack_view())
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -783,43 +978,78 @@ impl L3oApp {
     }
 
     fn mixer_view(&self) -> Element<'_, Message> {
-        let buses = self.model.buses();
-        if buses.is_empty() {
+        if self.model.buses().is_empty() {
             return text(self.t(keys::CONN_CONNECTING)).into();
         }
-        let sources = self
-            .model
-            .status
-            .as_ref()
-            .and_then(|s| s.sources.clone())
-            .unwrap_or_default();
+        let mut strips: Vec<Element<'_, Message>> = vec![self.master_strip()];
+        for bus in self.model.mixer_buses() {
+            strips.push(self.strip(bus));
+        }
 
-        let strips: Vec<_> = buses.iter().map(|bus| self.strip(bus, &sources)).collect();
-        let strips = row(strips).spacing(8).padding(8);
-
-        column![strips, rule::horizontal(1.0), self.master_section(),]
-            .padding(8)
-            .spacing(8)
+        let mut content = column![].height(Length::Fill).width(Length::Fill);
+        if let Some(channel) = self.model.channel_panel {
+            content = content.push(self.channel_panel_view(channel));
+        }
+        content
+            .push(
+                row(strips)
+                    .spacing(8)
+                    .padding(8)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            )
             .into()
     }
 
-    fn strip<'a>(
-        &'a self,
-        bus: &'a Bus,
-        sources: &[l3o_io::SourceSnapshot],
-    ) -> Element<'a, Message> {
+    /// The Master column: header, monitor device, Monitor-master fader, mute.
+    /// The Audience master lives in the gear panel.
+    fn master_strip(&self) -> Element<'_, Message> {
+        let mix = MixId::Monitor;
+        let gain_db = self
+            .drag
+            .get(&ControlKey::Master(mix))
+            .copied()
+            .unwrap_or_else(|| self.master_gain(mix));
+        let muted = self.master_muted(mix);
+        let start_db = gain_db;
+        let fader = VSlider::new(gain_to_normal(gain_db))
+            .on_gesture(move |gesture| match gesture {
+                Gesture::GestureStart => Message::MasterGainChanged {
+                    mix,
+                    gain_db: start_db,
+                },
+                Gesture::Gesturing(normal) => Message::MasterGainChanged {
+                    mix,
+                    gain_db: normal_to_gain(normal.into()),
+                },
+                Gesture::GestureEnd => Message::MasterReleased(mix),
+            })
+            .width(Length::Fixed(24.0))
+            .height(Length::FillPortion(77))
+            .style(FaderStyle {
+                accent: ACCENT_MASTER,
+                muted,
+            });
+
+        self.strip_shell(
+            self.t(keys::MIXER_MASTER).to_uppercase(),
+            ACCENT_MASTER,
+            icons::SLIDERS,
+            fader,
+            muted,
+            Message::MasterMuteToggled { mix, muted: !muted },
+            Channel::Master,
+            self.channel_device(None),
+        )
+    }
+
+    fn strip<'a>(&'a self, bus: &'a Bus) -> Element<'a, Message> {
         let id = bus.id.0;
-        let peak = sources
-            .iter()
-            .find(|s| s.bus == id)
-            .map(|s| s.peak)
-            .unwrap_or(0.0);
         let gain_db = self
             .drag
             .get(&ControlKey::Bus(id))
             .copied()
             .unwrap_or(bus.gain_db);
-
         let fader = VSlider::new(gain_to_normal(gain_db))
             .on_gesture(move |gesture| match gesture {
                 Gesture::GestureStart => Message::FaderStart(id),
@@ -830,27 +1060,234 @@ impl L3oApp {
                 Gesture::GestureEnd => Message::FaderEnd(id),
             })
             .width(Length::Fixed(24.0))
-            .height(Length::Fixed(140.0));
+            .height(Length::FillPortion(77))
+            .style(FaderStyle {
+                accent: accent(id),
+                muted: bus.muted,
+            });
+
+        self.strip_shell(
+            bus.name.to_uppercase(),
+            accent(id),
+            icon_for(id),
+            fader,
+            bus.muted,
+            Message::BusMuteToggled {
+                id,
+                muted: !bus.muted,
+            },
+            Channel::Bus(id),
+            self.channel_device(Some(id)),
+        )
+    }
+
+    /// One equal-width column: header (glyph, accent name, gear), device label,
+    /// full-height fader area, footer mute.
+    #[allow(clippy::too_many_arguments)]
+    fn strip_shell<'a>(
+        &'a self,
+        name: String,
+        accent_color: Color,
+        glyph: &'static [u8],
+        fader: VSlider<'a, Message, Theme>,
+        muted: bool,
+        mute_message: Message,
+        channel: Channel,
+        device: String,
+    ) -> Element<'a, Message> {
+        let header = container(
+            row![
+                icon(glyph, accent_color),
+                text(name).size(14).font(bold()).color(accent_color),
+                Space::new().width(Length::Fill).height(Length::Shrink),
+                self.gear_button(channel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(64.0))
+        .align_y(Alignment::Center);
+
+        let fader_area = container(
+            column![
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(15)),
+                fader,
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(8)),
+            ]
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .center_x(Length::Fill);
+
+        let footer = container(self.mute_button(muted, mute_message))
+            .height(Length::Fixed(56.0))
+            .center_y(Length::Fixed(56.0));
 
         container(
             column![
-                text(bus.name.as_str()).font(bold()),
-                progress_bar(0.0..=1.0, peak.clamp(0.0, 1.0)).girth(Length::Fixed(6.0)),
-                fader,
-                text(format!("{gain_db:.1} dB")).size(11),
-                checkbox(bus.muted)
-                    .label(self.t(keys::MIXER_MUTE))
-                    .on_toggle(move |muted| Message::BusMuteToggled { id, muted }),
-                self.send_row(bus, MixId::Monitor, self.t(keys::MIXER_SEND_MONITOR)),
-                self.send_row(bus, MixId::Stream, self.t(keys::MIXER_SEND_STREAM)),
+                header,
+                text(truncate(&device, 22)).size(13).color(TEXT_DIM),
+                fader_area,
+                footer,
             ]
-            .spacing(6)
-            .align_x(Alignment::Center),
+            .height(Length::Fill)
+            .spacing(6),
         )
-        .padding(6)
-        .width(Length::Fixed(112.0))
+        .padding(8)
+        .width(Length::FillPortion(1))
+        .height(Length::Fill)
+        .style(strip_style)
+        .into()
+    }
+
+    fn gear_button(&self, channel: Channel) -> Element<'_, Message> {
+        let mut gear = button(icon(icons::GEAR, TEXT_DIM))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .padding(0)
+            .style(icon_button_style);
+        if self.model.connected() {
+            gear = gear.on_press(Message::ChannelSettings(channel));
+        }
+        gear.into()
+    }
+
+    fn mute_button(&self, muted: bool, message: Message) -> Element<'_, Message> {
+        let glyph = if muted {
+            icons::SPEAKER_MUTED
+        } else {
+            icons::SPEAKER
+        };
+        let color = if muted { ACCENT_MUTED } else { TEXT_DIM };
+        let mut mute = button(icon(glyph, color))
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(40.0))
+            .padding(0)
+            .style(icon_button_style);
+        if self.model.connected() {
+            mute = mute.on_press(message);
+        }
+        mute.into()
+    }
+
+    /// One-line settings panel above the strips: per-bus device and sends, or
+    /// both masters for the Master column.
+    fn channel_panel_view(&self, channel: Channel) -> Element<'_, Message> {
+        let close = button(text("×").size(16))
+            .padding(0)
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .style(icon_button_style)
+            .on_press(Message::CloseChannelPanel);
+
+        let (title, accent_color, body): (String, Color, Element<'_, Message>) = match channel {
+            Channel::Master => (
+                self.t(keys::MIXER_MASTER).to_uppercase(),
+                ACCENT_MASTER,
+                column![
+                    self.master_column(MixId::Monitor, keys::MIXER_MASTER_MONITOR),
+                    self.master_column(MixId::Stream, keys::MIXER_MASTER_STREAM),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            Channel::Bus(id) => {
+                let Some(bus) = self.model.bus(id) else {
+                    return Space::new().into();
+                };
+                let options = self.bus_device_choices();
+                let selected = options
+                    .iter()
+                    .find(|choice| choice.0 == bus.output)
+                    .cloned();
+                let body = column![
+                    row![
+                        text(self.t(keys::MIXER_CHANNEL_DEVICE)).size(12),
+                        pick_list(options, selected, move |choice: Choice<Option<String>>| {
+                            Message::BusOutputSelected {
+                                id,
+                                device: choice.0,
+                            }
+                        }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    self.send_row(bus, MixId::Monitor, self.t(keys::MIXER_SEND_MONITOR)),
+                    self.send_row(bus, MixId::Stream, self.t(keys::MIXER_SEND_STREAM)),
+                    button(text(self.t(keys::MIXER_CHANNEL_EFFECTS)))
+                        .on_press(Message::OpenRack(id))
+                        .style(button::secondary),
+                ]
+                .spacing(8);
+                (bus.name.to_uppercase(), accent(id), body.into())
+            }
+        };
+
+        container(
+            column![
+                row![
+                    text(title).size(13).font(bold()).color(accent_color),
+                    Space::new().width(Length::Fill).height(Length::Shrink),
+                    close,
+                ]
+                .align_y(Alignment::Center),
+                body,
+            ]
+            .spacing(8),
+        )
+        .padding(10)
+        .width(Length::Fill)
         .style(container::bordered_box)
         .into()
+    }
+
+    /// Output-device choices for one bus (`None` = the Monitor mix).
+    fn bus_device_choices(&self) -> Vec<Choice<Option<String>>> {
+        let mut options = vec![Choice(
+            None::<String>,
+            self.t(keys::SETTINGS_BUS_OUTPUT_MONITOR).to_string(),
+        )];
+        options.extend(self.model.output_devices.iter().map(|device| {
+            let label = if device.is_default {
+                format!(
+                    "{} ({})",
+                    device.name,
+                    self.t(keys::SETTINGS_OUTPUT_DEFAULT_MARK)
+                )
+            } else {
+                device.name.clone()
+            };
+            Choice(Some(device.name.clone()), label)
+        }));
+        options
+    }
+
+    /// The device a channel ends up on: its own output, else the monitor
+    /// output (the mic shows its capture device).
+    fn channel_device(&self, bus: Option<u32>) -> String {
+        let config = self.model.config.as_ref();
+        let default = self.t(keys::SETTINGS_OUTPUT_DEFAULT).to_string();
+        match bus {
+            Some(4) => config
+                .and_then(|config| config.input_device.clone())
+                .unwrap_or(default),
+            Some(id) => self
+                .model
+                .bus(id)
+                .and_then(|bus| bus.output.clone())
+                .or_else(|| config.and_then(|config| config.output_device.clone()))
+                .unwrap_or(default),
+            None => config
+                .and_then(|config| config.output_device.clone())
+                .unwrap_or(default),
+        }
     }
 
     fn send_row<'a>(&'a self, bus: &'a Bus, mix: MixId, label: &'a str) -> Element<'a, Message> {
@@ -875,15 +1312,6 @@ impl L3oApp {
         ]
         .spacing(4)
         .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn master_section(&self) -> Element<'_, Message> {
-        row![
-            self.master_column(MixId::Monitor, keys::MIXER_MASTER_MONITOR),
-            self.master_column(MixId::Stream, keys::MIXER_MASTER_STREAM),
-        ]
-        .spacing(24)
         .into()
     }
 
@@ -1088,24 +1516,9 @@ impl L3oApp {
 
         // One row per bus: its own physical output, or the Monitor mix.
         let mut bus_rows = column![].spacing(6);
+        let device_choices = self.bus_device_choices();
         for bus in self.model.buses() {
-            let mut options = vec![Choice(
-                None::<String>,
-                self.t(keys::SETTINGS_BUS_OUTPUT_MONITOR).to_string(),
-            )];
-            options.extend(self.model.output_devices.iter().map(|device| {
-                let label = if device.is_default {
-                    format!(
-                        "{} ({})",
-                        device.name,
-                        self.t(keys::SETTINGS_OUTPUT_DEFAULT_MARK)
-                    )
-                } else {
-                    device.name.clone()
-                };
-                Choice(Some(device.name.clone()), label)
-            }));
-            let selected = options
+            let selected = device_choices
                 .iter()
                 .find(|choice| choice.0 == bus.output)
                 .cloned();
@@ -1113,12 +1526,14 @@ impl L3oApp {
             bus_rows = bus_rows.push(
                 row![
                     text(bus.name.as_str()).width(Length::Fixed(80.0)),
-                    pick_list(options, selected, move |choice: Choice<Option<String>>| {
-                        Message::BusOutputSelected {
+                    pick_list(
+                        device_choices.clone(),
+                        selected,
+                        move |choice: Choice<Option<String>>| Message::BusOutputSelected {
                             id,
                             device: choice.0,
                         }
-                    }),
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1177,6 +1592,13 @@ impl L3oApp {
                 .font(bold()),
             text(self.t(keys::SETTINGS_BUS_OUTPUTS_HINT)).size(11),
             bus_rows,
+            rule::horizontal(1.0),
+            checkbox(config.system_capture)
+                .label(self.t(keys::SETTINGS_SYSTEM_CAPTURE))
+                .on_toggle(Message::SystemCaptureToggled),
+            checkbox(config.mic_output)
+                .label(self.t(keys::SETTINGS_MIC_OUTPUT))
+                .on_toggle(Message::MicOutputToggled),
             rule::horizontal(1.0),
             row![
                 text(self.t(keys::SETTINGS_SHORTCUT_PANIC)),

@@ -20,33 +20,41 @@ flowchart LR
     ENG --> AUD[Audience mix] --> SDEV[("L3O Stream")] --> OBS[OBS]
 ```
 
-## Current state (verified in code)
+## Current state
 
-| Diagram element                                                     | Status                                                              | Where                                                               |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `L3O Game/Chat/Media/Aux` sinks as adapter nodes with monitor ports | **Done**                                                            | `crates/l3o-pw/src/session.rs::create_sink`                         |
-| App audio enters the matching bus                                   | **Done** (flexaudio monitor capture)                                | `crates/l3o-io/src/run.rs`                                          |
-| Per-bus gain + EQ + effects                                         | **Done**                                                            | `crates/l3o-engine/src/engine.rs`, `crates/l3o-core/src/effects.rs` |
-| Monitor mix → physical device                                       | **Done**                                                            | `l3o-io/src/graph.rs::produce_device_block`                         |
-| Per-bus alternative physical device                                 | **Done**                                                            | `Bus.output`, `l3o-io/src/fanout.rs`                                |
-| Independent Stream (audience) faders                                | **Done in the engine**                                              | `Bus.sends.stream`, `Request::SetBusSend`                           |
-| Master Stream mix reaches listeners                                 | **Missing**: `accum.stream` is computed and discarded               | `l3o-io/src/graph.rs`                                               |
-| `L3O Stream` playback stream                                        | **Dormant**: implemented, never called                              | `crates/l3o-pw/src/streams.rs::create_stream_out`                   |
-| `L3O Microphone` virtual **input**                                  | **Missing**: we only expose sinks, no source                        | —                                                                   |
-| Mic chain (gate, EQ, compressor, limiter)                           | **Done**                                                            | `l3o-core/src/effects.rs::mic_chain`                                |
-| AI noise suppression ("ClearCast-like")                             | **Missing**: `NoopDenoiser`                                         | `crates/l3o-dsp/src/denoise.rs`                                     |
-| `System` bus duplicate audio                                        | **Design smell**: catches every app, so routed apps are heard twice | `run.rs` bus 5 loopback                                             |
-| Automatic app→bus rules                                             | **Missing**: user picks the sink per app                            | —                                                                   |
-| 360° spatial audio                                                  | **Missing** (new DSP domain)                                        | —                                                                   |
+**Implemented** (Phases 0–3): the mixer strips exactly as specified, the
+`L3O Stream` playback (audience mix), the `L3O Microphone` virtual source,
+`System` as opt-in, and the per-channel settings panel. Remaining from the
+plan: P4's device-hotplug fallback, P5 app rules, P6 denoise, P7 spatial.
 
-Two facts drive the sequencing:
+| Diagram element                               | Status                               | Where                                                   |
+| --------------------------------------------- | ------------------------------------ | ------------------------------------------------------- |
+| Bus sinks as adapter nodes with monitor ports | **Done**                             | `l3o-pw/src/session.rs::create_sink`                    |
+| App audio enters the matching bus             | **Done** (flexaudio monitor capture) | `l3o-io/src/run.rs`                                     |
+| Per-bus gain + EQ + effects                   | **Done**                             | engine + `l3o-core/src/effects.rs`                      |
+| Monitor mix → physical device                 | **Done**                             | `l3o-io/src/graph.rs`                                   |
+| Per-bus alternative physical device           | **Done**                             | `Bus.output`, channel panel                             |
+| Independent audience faders                   | **Done**                             | `Bus.sends.stream`                                      |
+| Audience mix → `L3O Stream`                   | **Done**                             | `graph.rs` stream tap → `session.rs::ensure_stream_out` |
+| `L3O Microphone` virtual input                | **Done**                             | `graph.rs` mic tap → `session.rs::ensure_mic_out`       |
+| Mic chain (gate/EQ/comp/limiter)              | **Done**                             | `l3o-core/src/effects.rs::mic_chain`                    |
+| AI noise suppression                          | Missing (`NoopDenoiser`)             | `l3o-dsp/src/denoise.rs`                                |
+| `System` duplicate audio                      | Fixed: opt-in, default off           | `Config::system_capture`                                |
+| Automatic app→bus rules                       | Missing (pick the sink per app)      | —                                                       |
+| 360° spatial audio                            | Missing (new DSP domain)             | —                                                       |
 
-1. The engine already produces **two full mixes per block**
-   (`MixAccumulator { monitor, stream, direct }`), and the Stream mix has
-   per-bus faders. Only delivery is missing.
-2. `l3o-pw` already contains the playback/monitor stream machinery
-   (`streams.rs`, `MediaRegistry`), but nothing wires it up. It was superseded
-   for capture by flexaudio and never used for playback.
+Implementation notes that matter:
+
+1. Both taps are fixed-size `rtrb::Producer<f32>` writes from the render
+   callback (no allocation, no lock) into a ring the PipeWire stream drains.
+2. `L3O Stream Out` is linked with `link-factory`, **not** `AUTOCONNECT`:
+   WirePlumber ignored `target.object` and sent the audience mix to the
+   speakers instead.
+3. A playback buffer exposes its _capacity_ in `data()`, not the request; the
+   stream fills `Buffer::requested()` frames (needs the `v0_3_49` pipewire
+   feature) or the sink would receive silence.
+4. `System` capture and `mic_output` are read at engine start, so the daemon
+   restarts a running engine when either patch changes.
 
 ## Cross-cutting rule: the render callback must stay RT-safe
 
@@ -171,7 +179,11 @@ Values are starting points; tune against the reference screenshot.
      the white handle inside a 24 px hit area, and handles drag gestures
      itself. ~200 lines, no engine changes, exact pixels.
      Recommendation: B for fidelity; keep A as the fallback if canvas drag
-     interaction proves fiddly.
+     interaction proves fiddly. **Implemented**: option A with
+     `Appearance::Classic` (a 4 px two-tone rail centred in a 24 px hit area,
+     white 10 px handle). Option B remains the path for the exact
+     fill-under-handle look; the tradeoff is the missing filled portion, not
+     the interaction.
 3. **Icons.** Enable iced's `svg` feature: `iced = { features =
 ["image-without-codecs", "svg"] }`, embed assets with
    `svg::Handle::from_memory(include_bytes!("../assets/icons/gamepad.svg"))`.

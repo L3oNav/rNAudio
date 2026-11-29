@@ -47,6 +47,13 @@ pub struct Config {
     /// Selected input device name, `None` = system default.
     #[serde(default)]
     pub input_device: Option<String>,
+    /// Opt-in catch-all loopback on the `System` bus. Off by default: it
+    /// re-captures apps already routed into an L3O sink, duplicating them.
+    #[serde(default)]
+    pub system_capture: bool,
+    /// Expose the processed mic as the `L3O Microphone` input device.
+    #[serde(default = "truthy")]
+    pub mic_output: bool,
     #[serde(default = "default_block_frames")]
     pub block_frames: u32,
     #[serde(default)]
@@ -62,6 +69,9 @@ pub struct Config {
 
 fn one() -> u32 {
     1
+}
+fn truthy() -> bool {
+    true
 }
 fn default_block_frames() -> u32 {
     128
@@ -79,6 +89,8 @@ impl Default for Config {
             schema_version: CONFIG_SCHEMA_VERSION,
             output_device: None,
             input_device: None,
+            system_capture: false,
+            mic_output: true,
             block_frames: default_block_frames(),
             theme: Theme::default(),
             language: default_language(),
@@ -123,6 +135,12 @@ impl Config {
         }
         if let Some(v) = patch.input_device {
             next.input_device = v;
+        }
+        if let Some(v) = patch.system_capture {
+            next.system_capture = v;
+        }
+        if let Some(v) = patch.mic_output {
+            next.mic_output = v;
         }
         if let Some(v) = patch.block_frames {
             next.block_frames = v;
@@ -190,6 +208,8 @@ pub struct ConfigPatch {
     pub schema_version: Option<u32>,
     pub output_device: Option<Option<String>>,
     pub input_device: Option<Option<String>>,
+    pub system_capture: Option<bool>,
+    pub mic_output: Option<bool>,
     pub block_frames: Option<u32>,
     pub theme: Option<Theme>,
     pub language: Option<String>,
@@ -508,6 +528,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(config.output_device, None);
+    }
+
+    #[test]
+    fn patch_toggles_capture_and_mic_output() {
+        let mut config = Config::default();
+        assert!(!config.system_capture, "the catch-all is opt-in");
+        assert!(config.mic_output);
+        config
+            .apply_patch(ConfigPatch {
+                system_capture: Some(true),
+                mic_output: Some(false),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        assert!(config.system_capture);
+        assert!(!config.mic_output);
+    }
+
+    #[test]
+    fn old_config_without_the_new_flags_keeps_defaults() {
+        let config: Config = toml::from_str("schema_version = 1\n").unwrap();
+        assert!(!config.system_capture);
+        assert!(config.mic_output);
     }
 
     #[test]

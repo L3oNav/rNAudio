@@ -28,17 +28,18 @@ in [`plan-sonar-routing.md`](plan-sonar-routing.md).
   would receive the same "all apps except us" mix instead of its own sink
   monitor. Only the microphone and the `System` bus (which captures the
   default output and would otherwise feed our own playback back) use it.
-- **Pending**: the `L3O Stream` sink has no playback stream yet (OBS captures
-  silence), application rules / manual moves (§ _Routing precedence_) are
-  designed but not wired, and the `L3O Mic` / `L3O System` sinks are created
-  for parity but do not feed buses 4–5 — those keep the physical microphone
-  and the default output's loopback, which is what prevents `L3O System` from
-  swallowing every unrouted app. Consequence worth knowing: because `System`
-  captures every application stream that is not the daemon's own, an app that
-  _is_ routed into `L3O Game` is heard on both bus 0 and bus 5. Excluding just
-  the routed streams needs the app-rules work below; until then, Phase 3 of
-  [`plan-sonar-routing.md`](plan-sonar-routing.md) makes `System` opt-in
-  (default off), which removes the duplication for the normal layout.
+- **Also done**: the engine's audience mix is played into `L3O Stream`
+  through an explicitly linked stream (`link-factory`, never `AUTOCONNECT` —
+  the session manager would route it to the default speakers), and the
+  processed mic is published as `L3O Microphone` (`Audio/Source`), so a
+  game/Discord/OBS can pick it as its input device.
+- **Opt-in catch-all**: `System` is off by default (`Config.system_capture`).
+  When on, it captures every app except the daemon's own output, so an app
+  already routed into a bus is heard twice; when off, unrouted apps simply
+  play to the physical device outside the mixer. Toggling it restarts a
+  running engine, because capture sources are opened at start.
+- **Pending**: automatic app→bus rules (users pick the sink in each app) and
+  HRTF spatial audio.
 
 ## Topology
 

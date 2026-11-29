@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 # image-without-codecs: iced_audio's VSlider requires image::Renderer on the
 # renderer, which is feature-gated in both iced backends.
-iced = { version = "0.14", features = ["image-without-codecs"] }
+iced = { version = "0.14", features = ["image-without-codecs", "svg"] }
 iced_audio = { version = "0.17", default-features = false, features = [
   "v_slider",
 ] }

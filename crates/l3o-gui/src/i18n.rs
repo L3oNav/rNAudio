@@ -27,6 +27,11 @@ pub mod keys {
     pub const MIXER_MUTE: &str = "mixer.mute";
     pub const MIXER_MASTER_MONITOR: &str = "mixer.master_monitor";
     pub const MIXER_MASTER_STREAM: &str = "mixer.master_stream";
+    pub const MIXER_MASTER: &str = "mixer.master";
+    pub const MIXER_CHANNEL: &str = "mixer.channel";
+    pub const MIXER_CHANNEL_CLOSE: &str = "mixer.channel_close";
+    pub const MIXER_CHANNEL_EFFECTS: &str = "mixer.channel_effects";
+    pub const MIXER_CHANNEL_DEVICE: &str = "mixer.channel_device";
     pub const ACTION_PANIC: &str = "action.panic";
     pub const ACTION_PANIC_CLEAR: &str = "action.panic_clear";
     pub const ACTION_PANICKED: &str = "action.panicked";
@@ -58,6 +63,8 @@ pub mod keys {
     pub const SETTINGS_BUS_OUTPUTS: &str = "settings.bus_outputs";
     pub const SETTINGS_BUS_OUTPUTS_HINT: &str = "settings.bus_outputs_hint";
     pub const SETTINGS_BUS_OUTPUT_MONITOR: &str = "settings.bus_output_monitor";
+    pub const SETTINGS_SYSTEM_CAPTURE: &str = "settings.system_capture";
+    pub const SETTINGS_MIC_OUTPUT: &str = "settings.mic_output";
     pub const SETTINGS_SHORTCUT_PANIC: &str = "settings.shortcut_panic";
     pub const SETTINGS_SHORTCUT_HEAR: &str = "settings.shortcut_hear";
     pub const SETTINGS_SHORTCUT_HINT: &str = "settings.shortcut_hint";
@@ -68,7 +75,7 @@ pub mod keys {
     pub const BANNER_DISMISSED: &str = "banner.dismiss";
 }
 
-pub const ALL_KEYS: [&str; 60] = [
+pub const ALL_KEYS: [&str; 67] = [
     keys::APP_TITLE,
     keys::CONN_CONNECTING,
     keys::CONN_UNAVAILABLE,
@@ -90,6 +97,11 @@ pub const ALL_KEYS: [&str; 60] = [
     keys::MIXER_MUTE,
     keys::MIXER_MASTER_MONITOR,
     keys::MIXER_MASTER_STREAM,
+    keys::MIXER_MASTER,
+    keys::MIXER_CHANNEL,
+    keys::MIXER_CHANNEL_CLOSE,
+    keys::MIXER_CHANNEL_EFFECTS,
+    keys::MIXER_CHANNEL_DEVICE,
     keys::ACTION_PANIC,
     keys::ACTION_PANIC_CLEAR,
     keys::ACTION_PANICKED,
@@ -121,6 +133,8 @@ pub const ALL_KEYS: [&str; 60] = [
     keys::SETTINGS_BUS_OUTPUTS,
     keys::SETTINGS_BUS_OUTPUTS_HINT,
     keys::SETTINGS_BUS_OUTPUT_MONITOR,
+    keys::SETTINGS_SYSTEM_CAPTURE,
+    keys::SETTINGS_MIC_OUTPUT,
     keys::SETTINGS_SHORTCUT_PANIC,
     keys::SETTINGS_SHORTCUT_HEAR,
     keys::SETTINGS_SHORTCUT_HINT,
@@ -169,6 +183,11 @@ fn en(key: &str) -> Option<&'static str> {
         keys::MIXER_MUTE => "Mute",
         keys::MIXER_MASTER_MONITOR => "Monitor master",
         keys::MIXER_MASTER_STREAM => "Stream master",
+        keys::MIXER_MASTER => "Master",
+        keys::MIXER_CHANNEL => "Channel",
+        keys::MIXER_CHANNEL_CLOSE => "Close",
+        keys::MIXER_CHANNEL_EFFECTS => "Effects",
+        keys::MIXER_CHANNEL_DEVICE => "Output",
         keys::ACTION_PANIC => "PANIC",
         keys::ACTION_PANIC_CLEAR => "Clear panic",
         keys::ACTION_PANICKED => "PANIC ACTIVE",
@@ -202,6 +221,8 @@ fn en(key: &str) -> Option<&'static str> {
             "A bus routed to its own device leaves the Monitor mix. Applies immediately."
         }
         keys::SETTINGS_BUS_OUTPUT_MONITOR => "Monitor mix",
+        keys::SETTINGS_SYSTEM_CAPTURE => "Capture every app on the System bus",
+        keys::SETTINGS_MIC_OUTPUT => "Expose the mic as \"L3O Microphone\"",
         keys::SETTINGS_SHORTCUT_PANIC => "Panic hotkey",
         keys::SETTINGS_SHORTCUT_HEAR => "Hear-stream hotkey",
         keys::SETTINGS_SHORTCUT_HINT => "e.g. Ctrl+F12 — registration arrives with tray support",
@@ -237,8 +258,13 @@ fn es(key: &str) -> Option<&'static str> {
         keys::MIXER_SEND_MONITOR => "Envío mon",
         keys::MIXER_SEND_STREAM => "Envío str",
         keys::MIXER_MUTE => "Silenciar",
-        keys::MIXER_MASTER_MONITOR => "Master monitor",
-        keys::MIXER_MASTER_STREAM => "Master stream",
+        keys::MIXER_MASTER_MONITOR => "Master Monitor",
+        keys::MIXER_MASTER_STREAM => "Master Audiencia",
+        keys::MIXER_MASTER => "Master",
+        keys::MIXER_CHANNEL => "Canal",
+        keys::MIXER_CHANNEL_CLOSE => "Cerrar",
+        keys::MIXER_CHANNEL_EFFECTS => "Efectos",
+        keys::MIXER_CHANNEL_DEVICE => "Salida",
         keys::ACTION_PANIC => "PÁNICO",
         keys::ACTION_PANIC_CLEAR => "Quitar pánico",
         keys::ACTION_PANICKED => "PÁNICO ACTIVO",
@@ -272,6 +298,8 @@ fn es(key: &str) -> Option<&'static str> {
             "Un bus con su propio dispositivo sale de la mezcla Monitor. Se aplica al instante."
         }
         keys::SETTINGS_BUS_OUTPUT_MONITOR => "Mezcla Monitor",
+        keys::SETTINGS_SYSTEM_CAPTURE => "Capturar todas las apps en el bus System",
+        keys::SETTINGS_MIC_OUTPUT => "Exponer el micrófono como \"L3O Microphone\"",
         keys::SETTINGS_SHORTCUT_PANIC => "Atajo de pánico",
         keys::SETTINGS_SHORTCUT_HEAR => "Atajo de escuchar stream",
         keys::SETTINGS_SHORTCUT_HINT => {
@@ -311,7 +339,7 @@ mod tests {
             assert!(en(unknown).is_none(), "en leaked {unknown:?}");
             assert!(es(unknown).is_none(), "es leaked {unknown:?}");
         }
-        assert_eq!(ALL_KEYS.len(), 60);
+        assert_eq!(ALL_KEYS.len(), 67);
     }
 
     #[test]

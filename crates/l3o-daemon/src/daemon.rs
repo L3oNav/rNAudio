@@ -38,6 +38,9 @@ pub struct Daemon {
     /// Buses whose audio arrives through an L3O sink (`L3O Game`, …), as
     /// `(bus id, sink name)`. Empty when PipeWire is not available.
     bus_sinks: Vec<(BusId, String)>,
+    /// Global id of the `L3O Stream` sink, target of the audience playback.
+    #[cfg(target_os = "linux")]
+    stream_sink_id: Option<u32>,
     /// Owns the per-bus PipeWire sinks and the client connection behind them.
     /// Dropping it disconnects this client, which removes the sinks (they are
     /// not lingered), so stopping `l3od` cleans up after itself.
@@ -99,6 +102,8 @@ impl Daemon {
             instance,
             bus_sinks: Vec::new(),
             #[cfg(target_os = "linux")]
+            stream_sink_id: None,
+            #[cfg(target_os = "linux")]
             pipewire: None,
         }
     }
@@ -139,6 +144,10 @@ impl Daemon {
                         _ => None,
                     })
                     .collect();
+                self.stream_sink_id = sinks
+                    .iter()
+                    .find(|sink| sink.target == l3o_pw::BusTarget::Stream)
+                    .map(|sink| sink.node_id);
                 self.pipewire = Some(session);
             }
             Err(error) => {
@@ -329,6 +338,12 @@ impl Daemon {
             )),
             Request::SetBusOutput { id, device } => self.set_bus_output(id, device),
             Request::SetConfig { patch } => {
+                let capture_changed = patch
+                    .system_capture
+                    .is_some_and(|value| value != self.config.system_capture)
+                    || patch
+                        .mic_output
+                        .is_some_and(|value| value != self.config.mic_output);
                 self.config
                     .apply_patch(patch)
                     .map_err(|e| err(ErrorCode::InvalidParameter, e.to_string()))?;
@@ -338,6 +353,12 @@ impl Daemon {
                         ErrorCode::Internal,
                         format!("config applied but could not be saved: {e}"),
                     ));
+                }
+                // Capture sources and the virtual mic are opened at engine
+                // start, so a running engine must be restarted to apply them.
+                if capture_changed && self.run.is_some() {
+                    self.stop_engine();
+                    self.start_engine()?;
                 }
                 // Echo the applied config so clients reflect theme/language
                 // changes without a second round trip.
@@ -428,6 +449,31 @@ impl Daemon {
                 })
             })
             .collect();
+        // External taps: the audience mix and the processed mic leave the
+        // engine through preallocated rings that the PipeWire streams drain.
+        #[allow(unused_mut)]
+        let mut taps = l3o_io::Taps::default();
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.pipewire {
+            let capacity = self.block_frames * 2 * 256;
+            if self.stream_sink_id.is_some() {
+                let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+                match session.stream_out(consumer) {
+                    Ok(()) => taps.stream = Some(producer),
+                    Err(error) => tracing::warn!(%error, "cannot start the L3O Stream playback"),
+                }
+            }
+            if self.config.mic_output {
+                let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+                match session.mic_out(consumer) {
+                    Ok(()) => taps.mic = Some(producer),
+                    Err(error) => tracing::warn!(%error, "cannot start the L3O Microphone"),
+                }
+            } else {
+                // The device must disappear, not linger silent.
+                let _ = session.mic_off();
+            }
+        }
         match l3o_io::start_device_run(
             self.config.input_device.clone(),
             None,
@@ -436,6 +482,8 @@ impl Daemon {
             self.bus_sinks.clone(),
             engine,
             self.block_frames,
+            self.config.system_capture,
+            taps,
         ) {
             Ok(run) => {
                 self.run = Some(run);

@@ -7,13 +7,16 @@ verified, and where the limits are.
 
 ## Mixer layout
 
-The mixer body is specified in [`plan-sonar-routing.md`](plan-sonar-routing.md),
-section _Phase 0 — Mixer body: six channel strips_: six equal-width columns
-(`MASTER | GAME | CHAT | MEDIA | AUX | MIC`), each with a header
-(glyph, accent-colored name, gear), a truncated device label, a full-height
-fader and a footer mute button. Per-channel sends, output routing and effects
-live in the gear's channel panel; the `System` channel only appears when the
-catch-all capture is enabled.
+The mixer body is [`plan-sonar-routing.md`](plan-sonar-routing.md) Phase 0:
+six equal-width full-height columns (`MASTER | GAME | CHAT | MEDIA | AUX |
+MIC`). Each column has a 64 px header (SVG glyph, accent-colored uppercase
+name, gear), a truncated device label, a full-height fader (4 px rail in a
+24 px hit area, white handle) and a 56 px footer mute button. The gear opens a
+one-line channel panel with the output-device picker, the Monitor/Stream sends
+and an "Effects" shortcut into the rack. `System` only appears when
+`system_capture` is enabled, and the Settings tab exposes that flag plus the
+`L3O Microphone` toggle; both restart a running engine because capture sources
+are opened at start.
 
 ## Process model
 

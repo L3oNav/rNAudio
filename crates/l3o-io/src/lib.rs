@@ -19,7 +19,7 @@ pub use convert::{ConvertError, LinearResampler, adapt_channels, to_device_sampl
 pub use fanout::{BusOutput, DirectCounters, DirectOutputStats};
 pub use graph::{
     CaptureChunk, RenderGraph, RenderStats, RenderStatsSnapshot, SourceSnapshot, SourceTelemetry,
-    chunk_queue,
+    Taps, chunk_queue,
 };
 pub use l3o_dsp::denoise::{DenoiseStatus, Denoiser, NoopDenoiser};
 pub use output::{

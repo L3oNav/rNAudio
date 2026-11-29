@@ -210,6 +210,15 @@ impl SourceSlot {
     }
 }
 
+/// Pushes one block into a tap ring, dropping the tail when it is full.
+fn push_tap(tap: &mut rtrb::Producer<f32>, samples: &[f32]) {
+    for &sample in samples {
+        if tap.push(sample).is_err() {
+            return;
+        }
+    }
+}
+
 /// Engine plus I/O plumbing, designed to live inside the cpal output callback.
 ///
 /// shortcut: per-chunk channel adaptation grows `chunk_scratch` on first
@@ -237,7 +246,19 @@ pub struct RenderGraph {
     direct_routing: Vec<(BusId, usize)>,
     /// One feed per direct-output slot, pushed after every engine block.
     direct_feeds: Vec<crate::fanout::DirectFeed>,
+    /// Audience mix, drained by the `L3O Stream` playback.
+    stream_tap: Option<rtrb::Producer<f32>>,
+    /// Processed mic (post-chain), drained by the `L3O Microphone` source.
+    mic_tap: Option<rtrb::Producer<f32>>,
     stats: RenderStats,
+}
+
+/// Ring ends for the two external taps. Both are allocation-free on the
+/// render path and optional: no PipeWire means no tap.
+#[derive(Default)]
+pub struct Taps {
+    pub stream: Option<rtrb::Producer<f32>>,
+    pub mic: Option<rtrb::Producer<f32>>,
 }
 
 impl RenderGraph {
@@ -278,6 +299,8 @@ impl RenderGraph {
             callback_staging: vec![0.0; staging_frames * MAX_CHANNELS],
             direct_routing: Vec::new(),
             direct_feeds: Vec::new(),
+            stream_tap: None,
+            mic_tap: None,
             stats: RenderStats::default(),
         })
     }
@@ -292,6 +315,13 @@ impl RenderGraph {
         self.accum.set_direct_outputs(feeds.len());
         self.direct_routing = routing;
         self.direct_feeds = feeds;
+    }
+
+    /// Installs the external taps. Must be called before the graph moves into
+    /// the audio callback; it allocates once.
+    pub fn set_taps(&mut self, taps: Taps) {
+        self.stream_tap = taps.stream;
+        self.mic_tap = taps.mic;
     }
 
     pub fn block_frames(&self) -> usize {
@@ -412,6 +442,7 @@ impl RenderGraph {
         // Borrow split: engine, sources, routing and accum are disjoint fields.
         let engine = &mut self.engine;
         let routing = &self.direct_routing;
+        let mut mic_tap = self.mic_tap.take();
         for source in &mut self.sources {
             source.denoiser.process(&mut source.block, MAX_CHANNELS);
             let slot = routing
@@ -421,8 +452,21 @@ impl RenderGraph {
             let mut block = std::mem::take(&mut source.block);
             engine.process_routed(source.bus, &mut block, &mut self.accum, slot);
             source.block = block;
+            // Bus 4 is the mic: `process_routed` already applied gain and the
+            // chain in place, so this is the post-processing signal.
+            if source.bus == BusId(4)
+                && let Some(tap) = mic_tap.as_mut()
+            {
+                push_tap(tap, &source.block);
+            }
         }
+        self.mic_tap = mic_tap;
         engine.finish(&mut self.accum);
+
+        // The audience mix is post-master: this is exactly what OBS must hear.
+        if let Some(tap) = self.stream_tap.as_mut() {
+            push_tap(tap, &self.accum.stream);
+        }
 
         for (slot, feed) in self.direct_feeds.iter_mut().enumerate() {
             if let Some(stems) = self.accum.direct.get(slot) {
@@ -564,6 +608,66 @@ mod tests {
         let preset = Preset::default();
         let engine = Engine::new(&preset, SR, 2).unwrap();
         RenderGraph::new(engine, block, SR, ch, 4096).unwrap()
+    }
+
+    /// A graph with the mic chain cleared and both mic sends off, so the tap
+    /// tests can assert exact samples independently of filters and sends.
+    fn graph_flat_mic(block: usize, ch: usize) -> RenderGraph {
+        let mut preset = Preset::default();
+        {
+            let mic = preset.bus_mut(BusId(4)).unwrap();
+            mic.effects.clear();
+            mic.sends.monitor.enabled = false;
+            mic.sends.stream.enabled = false;
+        }
+        let engine = Engine::new(&preset, SR, 2).unwrap();
+        RenderGraph::new(engine, block, SR, ch, 4096).unwrap()
+    }
+
+    #[test]
+    fn stream_tap_carries_the_audience_mix() {
+        let mut g = graph(128, 2);
+        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(128 * 2 * 4);
+        g.set_taps(Taps {
+            stream: Some(producer),
+            mic: None,
+        });
+        let mut source = g.attach_source_plain(BusId(0), 2, SR, 8, 4096).unwrap();
+        source.push(dc_chunk(0.25, 128, 2)).unwrap();
+        let mut out = vec![0.0f32; 128 * 2];
+        g.render(&mut out);
+        let mut got = Vec::new();
+        while let Ok(sample) = consumer.pop() {
+            got.push(sample);
+        }
+        assert_eq!(got.len(), 128 * 2, "one stereo block reaches the tap");
+        assert!(
+            got.iter().all(|s| (s - 0.25).abs() < 1e-5),
+            "tap carries the post-master stream send"
+        );
+    }
+
+    #[test]
+    fn mic_tap_carries_the_processed_mic_without_the_sends() {
+        let mut g = graph_flat_mic(128, 2);
+        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(128 * 2 * 4);
+        g.set_taps(Taps {
+            stream: None,
+            mic: Some(producer),
+        });
+        let mut source = g.attach_source_plain(BusId(4), 2, SR, 8, 4096).unwrap();
+        source.push(dc_chunk(0.5, 128, 2)).unwrap();
+        let mut out = vec![0.0f32; 128 * 2];
+        g.render(&mut out);
+        let mut got = Vec::new();
+        while let Ok(sample) = consumer.pop() {
+            got.push(sample);
+        }
+        assert_eq!(got.len(), 128 * 2);
+        assert!(
+            got.iter().all(|s| (s - 0.5).abs() < 1e-5),
+            "mic tap is pre-send and post-chain"
+        );
     }
 
     fn dc_chunk(value: f32, frames: usize, ch: usize) -> CaptureChunk {

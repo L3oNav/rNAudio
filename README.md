@@ -56,8 +56,10 @@ Accessibility scope, E2E coverage, and known limitations are documented in
 `docs/gui.md`. Tray integration and global hotkey registration are still
 pending.
 
-Not implemented yet: automatic per-app routing rules (apps already select a
-bus sink from their own UI), the `L3O Stream` playback leg, packaging, and the
+Applications pick a `L3O …` output; the processed mic is published as the
+`L3O Microphone` input device, and `L3O Stream` carries an independent
+audience mix (its own faders per channel) for OBS. Not implemented yet:
+automatic per-app routing rules, HRTF spatial audio, packaging, and the
 macOS/Windows backends. Real-hardware smoke and soak runs are tracked in
 `docs/phase1-qa.md`. See [Roadmap](#roadmap).
 

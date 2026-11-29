@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 pipewire.workspace = true
+rtrb.workspace = true
 l3o-core = { path = "../l3o-core" }
 thiserror.workspace = true
 tracing.workspace = true

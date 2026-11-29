@@ -36,8 +36,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Real-time plumbing (wired up in M1)
 rtrb = "0.3"
 
-# Linux audio routing (Phase 3)
-pipewire = "0.10"
+# Linux audio routing (Phase 3). v0_3_49 enables `Buffer::requested`, which
+# tells a playback stream how many frames to produce (the buffer length is
+# the capacity, not the request).
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 rubato = "3"
 
 # Reviewed MIT fork of flexaudio-core 0.8.1 with ringbuf bumped from the
