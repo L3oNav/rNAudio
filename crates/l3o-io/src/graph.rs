@@ -33,7 +33,7 @@ pub fn chunk_queue(
 
 /// Per-source telemetry, readable from any thread. Written once per block
 /// by the render callback (atomic stores only), reset by
-/// [`TelemetryHandle::reset`].
+/// [`SourceTelemetry::reset`].
 #[derive(Clone, Default)]
 pub struct SourceTelemetry {
     /// Peak magnitude of the last block (`f32` bits).

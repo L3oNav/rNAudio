@@ -1,4 +1,11 @@
-//! `l3o` — command-line front end and M0 smoke tests.
+//! `l3o` — diagnostic and control CLI.
+//!
+//! Discovery and smoke tests (`devices`, `processes`, `caps`, `tone`,
+//! `latency`, `status`) run in-process against `l3o-io`. The `daemon`
+//! subcommands send one IPC request over the control socket and print the
+//! reply: `status`, `start`, `stop`, gains/sends/masters, and `shutdown`
+//! (stops the engine, removes the virtual sinks and exits `l3od`).
+
 
 use std::process::ExitCode;
 

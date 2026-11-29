@@ -1,6 +1,11 @@
-//! `l3o-gui` — the L3O Audio desktop GUI. A thin iced client over the
-//! daemon's local socket: closing the window never touches audio, because
-//! the engine lives in `l3od`.
+//! `l3o-gui` — desktop GUI entry point. Thin shell: logging, window settings
+//! (960x600, minimum 780x480) and the iced runtime around
+//! `l3o_gui::app::L3oApp`. Audio lives in `l3od`, so closing the window never
+//! stops the mixer.
+//!
+//! `-v/--verbose` enables debug for this project's crates only (wgpu, winit
+//! and naga stay at `warn`) and is forwarded to the daemon it spawns.
+
 
 use std::process::ExitCode;
 

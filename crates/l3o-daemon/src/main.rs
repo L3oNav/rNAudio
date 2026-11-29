@@ -3,6 +3,16 @@
 //! Long-lived headless process: owns the mixer engine and exposes a
 //! user-session Unix socket for local control. No network listener, no
 //! elevated privileges, no client required.
+//!
+//! Startup order matters: bind the control socket first (a stale or foreign
+//! daemon is reported before touching audio), then create the PipeWire sinks
+//! (tolerant: without PipeWire the mixer still runs), then serve. The engine
+//! starts on `EngineStart` — sent by the GUI when it launched this daemon, or
+//! by `l3o daemon start`.
+//!
+//! Flags: `-v/--verbose` sets a project-only debug filter; `--block-frames
+//! 128|256` overrides the config for this process. Logs go to stderr.
+
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};

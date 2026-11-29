@@ -1,6 +1,9 @@
-//! Workspace automation entry point.
+//! Workspace automation entry point (`cargo xtask <task>`).
 //!
-//! Run with `cargo xtask <task>`.
+//! `check` runs fmt, clippy with `-D warnings` and the test suite; `deny` runs
+//! cargo-deny for licenses and advisories. CI calls the same tasks, so local
+//! and remote gates cannot drift.
+
 
 fn main() {
     let task = std::env::args()

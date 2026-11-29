@@ -2,6 +2,27 @@
 //!
 //! Every [`Processor`] is designed to run inside the audio callback: no
 //! allocation, no locking and no panics on the hot path.
+//!
+//! # Contents
+//!
+//! - Effects: `ParametricEq`, `Compressor`, `Gate`, `DeEsser`,
+//!   `LookaheadLimiter`, and the stereo tools `Pan`, `Balance`, `Width`.
+//! - `Chain`: an ordered list built from `EffectSpec`, capped at
+//!   `l3o_core::MAX_CHAIN_EFFECTS`.
+//! - `Smoothed`: one-pole parameter ramps, which is how every gain change
+//!   stays click-free.
+//! - [`analysis`]: peak/RMS, K-weighting and loudness helpers used for
+//!   metering.
+//! - [`denoise`]: the `Denoiser` trait; `NoopDenoiser` is the honest fallback
+//!   until a frame-based suppressor lands.
+//!
+//! # How it is built
+//!
+//! State is allocated in `prepare`/`new`; `process` only mutates it.
+//! `AudioBlock` is a borrowed interleaved slice plus its layout, so processors
+//! never copy buffers. Coefficients are computed off the audio thread and
+//! swapped in as plain `Copy` values.
+
 
 pub mod analysis;
 pub mod smooth;

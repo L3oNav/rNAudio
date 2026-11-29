@@ -1,7 +1,28 @@
 //! Core domain model for L3O Audio.
 //!
-//! This crate is deliberately free of platform and audio-API code so it can be
-//! tested on every target and reused by the daemon, the GUI and the CLI.
+//! Deliberately free of platform and audio-API code so it can be tested on
+//! every target and reused by the daemon, the GUI and the CLI.
+//!
+//! # Contents
+//!
+//! - `Bus`, `Sends`, `Send`, `Master` and `Preset`: the complete mixer state
+//!   the daemon persists and the engine applies.
+//! - [`effects`]: serializable `EffectSpec` values plus their validation, so a
+//!   malformed chain is rejected before it reaches the audio callback.
+//! - [`gain`]: dB <-> linear conversion with the shared silence floor.
+//!
+//! # How it is built
+//!
+//! Plain `serde` structs and enums; the only logic is validation
+//! (`Preset::validate` rejects duplicate bus ids, non-finite or out-of-range
+//! gains, and over-long device names). Everything is `Serialize +
+//! Deserialize` because presets and status reports cross the daemon socket as
+//! JSON. No I/O, no threads, no media types: those live in `l3o-io`,
+//! `l3o-engine` and `l3o-pw`.
+//!
+//! Fixed points the other crates rely on: `CANONICAL_SAMPLE_RATE` (48 kHz),
+//! `MAX_CHANNELS` (stereo) and the `MIN_GAIN_DB`/`MAX_GAIN_DB` range.
+
 
 use serde::{Deserialize, Serialize};
 

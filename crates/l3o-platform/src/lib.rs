@@ -1,13 +1,10 @@
-//! Platform-specific virtual audio devices and application routing.
+//! Platform capabilities: backend detection and the routing trait the
+//! OS-specific implementations will fill.
 //!
-//! M0 only provides detection and the trait that the real backends will
-//! implement:
-//!
-//! * Linux: PipeWire null sinks per bus (no driver required).
-//! * macOS: process taps with `CATapMuteBehavior::mutedWhenTapped`, plus an
-//!   optional HAL plug-in for the Stream output.
-//! * Windows: WASAPI process loopback first; a signed driver or third-party
-//!   virtual cable later.
+//! Only `detect()` is wired today (the CLI's `status`); the trait is the seam
+//! where Linux PipeWire sinks, macOS taps and Windows loopback will live. Keep
+//! this crate dependency-free so it builds on every CI target.
+
 
 use l3o_core::{Bus, BusId};
 

@@ -5,7 +5,7 @@
 //! covered by the smoke-test checklist, not unit tests. Nothing here panics
 //! on the audio path; failures return `Err` or move a counter.
 //!
-//! The caller takes the engine's [`ControlSender`] before handing the engine
+//! The caller takes the engine's [`l3o_engine::ControlSender`] before handing the engine
 //! to [`start`]; this module owns no control surface.
 
 use std::sync::Arc;

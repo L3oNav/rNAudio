@@ -1,11 +1,32 @@
-//! L3O's owned PipeWire routing: bus sinks, monitor capture, stream moves,
-//! and the `L3O Stream` output — Phase 3 of the development plan.
+//! L3O's owned PipeWire routing: virtual sinks, the audience playback, the
+//! virtual microphone, and the ownership/cleanup rules around them.
 //!
-//! Design rules (from `docs/routing.md`):
-//! - We only ever destroy nodes that carry our `l3o.instance` tag.
-//! - Foreign nodes, user routes, and other clients' state are never touched.
-//! - PipeWire absence and stale state are explicit return values, never
-//!   panics.
+//! # Model
+//!
+//! One client thread owns a PipeWire main loop. Callers use `PwSession`, which
+//! sends commands over a channel and waits for a bounded reply; no PipeWire
+//! type ever leaves that thread.
+//!
+//! - Sinks: `adapter` nodes wrapping `support.null-audio-sink`, one per bus.
+//!   The adapter is what adds monitor ports and the volume `Props`; a bare
+//!   `spa-node-factory` node has neither (it reads as 0 % and captures
+//!   nothing).
+//! - Ownership: every node carries `l3o.instance` and `l3o.bus` tags; cleanup
+//!   only destroys nodes matching the caller's instance.
+//! - Registry cache: PipeWire announces the graph once, when the registry is
+//!   bound, so one listener lives for the whole session and every command
+//!   reads its map. Absent keys never clear cached tags: a node re-announces
+//!   its `info` after activation without the custom keys.
+//! - Streams: `L3O Stream Out` plays the audience mix into the Stream sink
+//!   through explicit `link-factory` links (never `AUTOCONNECT`, which routes
+//!   it to the default speakers), and `L3O Microphone` is an `Audio/Source`
+//!   apps link to.
+//! - Audio path: the render thread writes fixed `f32` blocks into two `rtrb`
+//!   rings (`MediaRegistry`); the stream callbacks drain them and fill only
+//!   `Buffer::requested()` frames, not the whole buffer capacity.
+//!
+//! Missing PipeWire is `PwError::Unavailable`, never a panic.
+
 
 use thiserror::Error;
 

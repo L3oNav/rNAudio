@@ -89,7 +89,7 @@ pub enum Request {
     },
     /// Stops the engine, removes the per-bus sinks and terminates the daemon.
     ///
-    /// Handled by the server (it owns the process), not by [`Daemon::handle`].
+    /// Handled by the server (it owns the process), not by [`crate::daemon::Daemon::handle`].
     Shutdown,
     /// Switches this connection into push mode. The connection stays open
     /// and receives [`PushFrame`]s; further control requests on it are
