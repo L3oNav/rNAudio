@@ -165,6 +165,7 @@ pass `--block-frames`.
 l3o daemon status                  # engine state, per-bus peak/rms, callback stats
 l3o daemon start                   # engine: running
 l3o daemon stop                    # engine: stopped (daemon keeps answering)
+l3o daemon shutdown                # engine stopped, `L3O …` sinks removed, daemon exits
 l3o daemon set-bus 4 --gain-db -12 --mute      # bus gain/mute (10 ms ramp)
 l3o daemon set-send 4 --mix stream --off       # per-bus send enable/gain
 l3o daemon set-send 4 --mix monitor --gain-db -6

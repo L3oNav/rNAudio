@@ -332,6 +332,11 @@ struct FoundNode {
 }
 
 /// Merges the full node properties into the cached summary.
+///
+/// Absent keys never clear cached data: a node re-announces its `info` after
+/// activation and those later events may omit the custom `l3o.*` tags, which
+/// would otherwise make an owned sink look foreign (and break the shutdown
+/// cleanup and stale-node replacement).
 fn merge_node_props(info: &mut NodeInfo, props: &pw::spa::utils::dict::DictRef) {
     if let Some(name) = props.get("node.name") {
         info.name = name.to_string();
@@ -339,8 +344,12 @@ fn merge_node_props(info: &mut NodeInfo, props: &pw::spa::utils::dict::DictRef) 
     if let Some(class) = props.get("media.class") {
         info.media_class = Some(class.to_string());
     }
-    info.instance = props.get(tags::INSTANCE).map(str::to_string);
-    info.bus = props.get(tags::BUS).and_then(tags::from_bus_tag);
+    if let Some(instance) = props.get(tags::INSTANCE) {
+        info.instance = Some(instance.to_string());
+    }
+    if let Some(bus) = props.get(tags::BUS).and_then(tags::from_bus_tag) {
+        info.bus = Some(bus);
+    }
 }
 
 /// Persistent registry cache.
@@ -636,12 +645,18 @@ fn cleanup(
     instance: &str,
 ) -> Result<u32, PwError> {
     roundtrip(mainloop, core)?;
-    let owned: Vec<u32> = cache
-        .infos()
-        .into_iter()
+    let infos = cache.infos();
+    let owned: Vec<u32> = infos
+        .iter()
         .filter(|n| n.instance.as_deref() == Some(instance))
         .map(|n| n.id)
         .collect();
+    tracing::debug!(
+        nodes = infos.len(),
+        owned = owned.len(),
+        instance,
+        "cleanup scan"
+    );
     let count = owned.len() as u32;
     for id in owned {
         destroy_owned(core, cache, id)?;

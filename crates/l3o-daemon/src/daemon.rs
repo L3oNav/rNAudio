@@ -379,6 +379,13 @@ impl Daemon {
                 self.send(Control::SetHearStream { enabled })
                     .map(|s| (s, None))
             }
+            // The server replies and exits the process; this arm only keeps the
+            // match total and leaves the daemon in a stopped state even if it
+            // is ever reached on its own (tests, embedded use).
+            Request::Shutdown => {
+                self.stop_engine();
+                Ok((self.status(), None))
+            }
         }
     }
 
@@ -448,6 +455,26 @@ impl Daemon {
     fn stop_engine(&mut self) {
         self.sender = None;
         self.run = None;
+        self.failed = false;
+    }
+
+    /// Last stop before the process exits: joins the audio threads and removes
+    /// the per-bus sinks instead of relying on the PipeWire client disconnect.
+    ///
+    /// Used by the IPC `Shutdown` handler. Safe to call at any engine state.
+    pub fn shutdown(&mut self) {
+        self.sender = None;
+        if let Some(run) = self.run.take() {
+            run.stop();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.pipewire.take() {
+            match session.cleanup(&self.instance) {
+                Ok(count) => tracing::info!(count, "bus sinks removed"),
+                Err(error) => tracing::warn!(%error, "cannot remove the bus sinks"),
+            }
+        }
+        self.bus_sinks.clear();
         self.failed = false;
     }
 

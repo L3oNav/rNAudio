@@ -15,7 +15,7 @@ use l3o_daemon::server;
 /// so a debug run is readable. `l3od` is the binary target (its own `main`
 /// logs), `l3o_daemon` the library.
 const VERBOSE_FILTER: &str =
-    "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
+    "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,l3o_pw=debug,warn";
 
 fn verbose() -> bool {
     std::env::args()

@@ -63,6 +63,8 @@ enum DaemonCommand {
     Start,
     /// Stop the engine.
     Stop,
+    /// Stop the engine, remove the `L3O …` sinks and exit the daemon.
+    Shutdown,
     /// Set a bus gain/mute.
     SetBus {
         /// Bus ID (see `l3o devices` and the default layout).
@@ -212,6 +214,13 @@ fn run(command: Option<Command>) -> Result<(), Box<dyn std::error::Error>> {
             DaemonCommand::Status => daemon_request(l3o_daemon::ipc::Request::Status),
             DaemonCommand::Start => daemon_request(l3o_daemon::ipc::Request::EngineStart),
             DaemonCommand::Stop => daemon_request(l3o_daemon::ipc::Request::EngineStop),
+            DaemonCommand::Shutdown => {
+                let result = daemon_request(l3o_daemon::ipc::Request::Shutdown);
+                if result.is_ok() {
+                    println!("daemon stopped; virtual sinks removed");
+                }
+                result
+            }
             DaemonCommand::SetBus { id, gain_db, mute } => {
                 daemon_request(l3o_daemon::ipc::Request::SetBusGain {
                     id,

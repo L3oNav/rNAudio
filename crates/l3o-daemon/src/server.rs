@@ -220,6 +220,24 @@ fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) -> Result<
                     .write_all(&raw)
                     .map_err(|_| WireError::Malformed)?;
             }
+            // The process owns the socket and the PipeWire client, so the
+            // exit is a server concern. Reply first so the CLI reports
+            // success, then stop the engine, delete the sinks and leave.
+            // `Daemon::shutdown` does the teardown explicitly because
+            // `process::exit` skips destructors.
+            Request::Shutdown => {
+                tracing::info!("shutdown requested");
+                let raw = write_response(&response_ok(frame.seq, daemon_status(daemon), None))?;
+                writer
+                    .lock()
+                    .map_err(|_| WireError::Malformed)?
+                    .write_all(&raw)
+                    .map_err(|_| WireError::Malformed)?;
+                daemon.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+                let _ = std::fs::remove_file(socket_path());
+                tracing::info!("l3od exiting");
+                std::process::exit(0);
+            }
             request => {
                 tracing::debug!(?request, "ipc request");
                 let (status, result) = {

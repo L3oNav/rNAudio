@@ -173,6 +173,21 @@ cargo run -p l3o-gui --example daemon_check
 cargo run -p l3o-io --example capture_probe -- "L3O Game" 3
 ```
 
+### Stopping
+
+| Goal                                                  | Command               |
+| ----------------------------------------------------- | --------------------- |
+| Silence the mixer but keep the app and the sinks      | `l3o daemon stop`     |
+| Stop everything and remove the `L3O …` sinks          | `l3o daemon shutdown` |
+| Same, when the socket has no healthy daemon behind it | `pkill -x l3od`       |
+
+The sinks belong to the daemon's PipeWire client, so they disappear on any
+exit — including a crash or `kill -9`. `l3o daemon shutdown` is the explicit
+path: it stops the engine, deletes the seven sinks through the PipeWire
+session, removes the control socket and exits. A stale socket left by a hard
+kill is replaced on the next start. The GUI keeps working: the next launch
+sees no daemon and starts a fresh one.
+
 ### Logs
 
 Logs go to **stderr**, so they stay in the terminal you launched the app

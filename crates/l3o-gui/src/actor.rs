@@ -96,7 +96,7 @@ pub fn ensure_daemon() -> DaemonStart {
             "RUST_LOG",
             // `l3od` is the binary target (its own startup logs);
             // `l3o_daemon` is the library.
-            "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn",
+            "l3od=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,l3o_pw=debug,warn",
         );
     }
     match command.spawn() {

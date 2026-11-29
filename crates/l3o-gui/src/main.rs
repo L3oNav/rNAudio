@@ -13,7 +13,7 @@ use l3o_gui::i18n::{self, keys};
 /// buries the lines that matter. `RUST_LOG` still wins for fine-grained work
 /// (e.g. `RUST_LOG=l3o_gui=trace`); `--verbose` is what overrides it.
 const VERBOSE_FILTER: &str =
-    "l3o_gui=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,warn";
+    "l3o_gui=debug,l3o_daemon=debug,l3o_io=debug,l3o_engine=debug,l3o_core=debug,l3o_pw=debug,warn";
 const DEFAULT_FILTER: &str = "warn";
 
 fn main() -> ExitCode {
